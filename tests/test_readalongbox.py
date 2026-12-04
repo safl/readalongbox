@@ -1,0 +1,413 @@
+# SPDX-FileCopyrightText: Simon A. F. Lund <os@safl.dk>
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""Book loading, page timing and tag handling in readalongbox.py.
+
+The Readalongbox class needs a GPU renderer and is exercised by running the
+app; these tests cover the module-level functions it is built on.
+"""
+
+import os
+import queue
+import time
+from pathlib import Path
+
+import pygame
+import pytest
+
+import readalongbox
+from readalongbox import Book, BookError
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def write_book(directory: Path, toml: str, files=("audio.ogg",)) -> Path:
+    directory.mkdir(parents=True)
+    for name in files:
+        (directory / name).write_bytes(b"")
+    (directory / "book.toml").write_text(toml, encoding="utf-8")
+    return directory
+
+
+def test_load_minimal_book(tmp_path):
+    book = readalongbox.load_book(write_book(tmp_path / "b", 'audio = "audio.ogg"\n'))
+    assert book.title == "b"
+    assert book.turns == ()
+    assert book.page_count == 1
+    assert book.cover is None
+
+
+def test_load_full_book(tmp_path):
+    d = write_book(tmp_path / "pp", """
+title = "Peter Pan"
+audio = "audio.ogg"
+turns = [10, 20.5]
+pages = ["p0.jpg", "p1.jpg", "p2.png"]
+tags = ["04:a1:b2:c3", "DEADBEEF"]
+""", files=("audio.ogg", "p0.jpg", "p1.jpg", "p2.png"))
+    book = readalongbox.load_book(d)
+    assert book.title == "Peter Pan"
+    assert book.turns == (10.0, 20.5)
+    assert book.cover == d / "p0.jpg"
+    assert book.tags == ("04A1B2C3", "DEADBEEF")
+
+
+@pytest.mark.parametrize("toml, files, message", [
+    ('title = "x"\n', ("audio.ogg",), "audio is missing"),
+    ('audio = "a.wav"\n', ("a.wav",), "is not one of"),
+    ('audio = "gone.ogg"\n', (), "does not exist"),
+    ('audio = "audio.ogg"\nturns = [5, 3]\n', ("audio.ogg",), "increasing"),
+    ('audio = "audio.ogg"\nturns = [0, 3]\n', ("audio.ogg",), "positive"),
+    ('audio = "audio.ogg"\nturns = ["5"]\n', ("audio.ogg",), "list of seconds"),
+    ('audio = "audio.ogg"\nturns = [5]\npages = ["p.jpg"]\n',
+     ("audio.ogg", "p.jpg"), "1 pages need 0 turns"),
+    ('audio = "audio.ogg"\ntags = ["xyz"]\n', ("audio.ogg",), "not a hex UID"),
+    ('audio = "audio.ogg"\ntags = ["ABC"]\n', ("audio.ogg",), "not a hex UID"),
+    ('audio = \n', ("audio.ogg",), "book.toml"),
+])
+def test_load_book_rejects(tmp_path, toml, files, message):
+    with pytest.raises(BookError, match=message):
+        readalongbox.load_book(write_book(tmp_path / "b", toml, files))
+
+
+def test_library_sorts_and_reports(tmp_path):
+    write_book(tmp_path / "b", 'title = "bambi"\naudio = "audio.ogg"\ntags = ["01"]\n')
+    write_book(tmp_path / "a", 'title = "Aristocats"\naudio = "audio.ogg"\ntags = ["01"]\n')
+    write_book(tmp_path / "broken", 'audio = "missing.ogg"\n', files=())
+    (tmp_path / "not-a-book").mkdir()
+    books, errors = readalongbox.load_library([tmp_path, tmp_path / "absent"])
+    assert [b.title for b in books] == ["Aristocats", "bambi"]
+    assert any(e.startswith("broken:") for e in errors)
+    assert "b: tag 01 is also on a" in errors
+    assert readalongbox.book_for_tag(books, "01").title == "Aristocats"
+    assert readalongbox.book_for_tag(books, "02") is None
+
+
+def test_books_roots(monkeypatch):
+    monkeypatch.delenv("READALONGBOX_BOOKS_DIR", raising=False)
+    assert readalongbox.books_roots()[0] == Path("/media/readalong/books")
+    monkeypatch.setenv("READALONGBOX_BOOKS_DIR", os.pathsep.join(["/x", "/y"]))
+    assert readalongbox.books_roots() == [Path("/x"), Path("/y")]
+
+
+def test_usb_books_dir_matches_fstab_mountpoint():
+    script = (ROOT / "scripts/rpi_image_customize.py").read_text(encoding="utf-8")
+    assert f'USB_MOUNTPOINT = "{readalongbox.USB_BOOKS_DIR.parent}"' in script
+
+
+@pytest.mark.parametrize("t, page", [
+    (0.0, 0), (9.99, 0), (10.0, 1), (15.0, 1), (20.0, 2), (999.0, 2)])
+def test_page_at(t, page):
+    assert readalongbox.page_at((10.0, 20.0), t) == page
+
+
+def test_page_start():
+    turns = (10.0, 20.0)
+    assert [readalongbox.page_start(turns, p) for p in range(4)] == [0.0, 10.0, 20.0, 20.0]
+    assert readalongbox.page_start((), 0) == 0.0
+
+
+def test_fit():
+    assert readalongbox.fit(1200, 1600, 1920, 1080) == (810, 1080)
+    assert readalongbox.fit(400, 100, 1920, 1080) == (1920, 480)
+
+
+def test_wrap_words():
+    lines = readalongbox.wrap_words("a bb ccc dddddddd e", len, 6)
+    assert lines == ["a bb", "ccc", "dddddddd", "e"]
+    assert readalongbox.wrap_words("", len, 6) == []
+
+
+def test_uid_from_response():
+    assert readalongbox.uid_from_response([0x04, 0xA1, 0x0B], 0x90, 0x00) == "04A10B"
+    assert readalongbox.uid_from_response([0x04], 0x63, 0x00) is None
+    assert readalongbox.uid_from_response([], 0x90, 0x00) is None
+
+
+def test_reader_uids_are_normalized_tags():
+    uid = readalongbox.uid_from_response([0x04, 0xA1, 0xB2, 0xC3], 0x90, 0x00)
+    assert readalongbox.normalize_tag(uid) == uid
+
+
+def _book(name):
+    return Book(Path(name), name, Path(name) / "audio.ogg", (), None, (), ())
+
+
+def test_tag_action():
+    a, b = _book("a"), _book("b")
+    assert readalongbox.tag_action(a, None, False) == "open"
+    assert readalongbox.tag_action(b, a, False) == "open"
+    assert readalongbox.tag_action(a, a, False) == "toggle"
+    assert readalongbox.tag_action(a, a, True) == "open"
+    assert readalongbox.tag_action(None, a, False) == "unknown"
+
+
+def test_tone():
+    pcm = readalongbox.tone((440.0, 660.0), 0.1, 8000)
+    assert len(pcm) == 2 * 800 * 2 * 2  # two tones, 800 frames, stereo, 16 bit
+
+
+@pytest.fixture
+def headless_app(tmp_path, monkeypatch):
+    """The app without a display. The books' audio files are empty, so
+    pygame cannot load them and Playback runs the pages on the clock."""
+    for name, tag in (("a", "0A"), ("b", "0B")):
+        write_book(tmp_path / name, f'title = "{name}"\naudio = "audio.ogg"\n'
+                   f'turns = [0.2, 0.4]\ntags = ["{tag}"]\n')
+    monkeypatch.setenv("READALONGBOX_BOOKS_DIR", str(tmp_path))
+    monkeypatch.setattr(readalongbox, "pcsc_readers", None)
+    monkeypatch.setattr(readalongbox, "gpiozero", None)
+    monkeypatch.setattr(readalongbox, "DeviceManager", None)
+    app = readalongbox.Readalongbox(headless=True)
+    yield app
+    app.playback.stop()
+    pygame.quit()
+
+
+def test_headless_tags_open_pause_and_switch(headless_app):
+    app = headless_app
+    assert app.renderer is None
+    assert [b.title for b in app.books] == ["a", "b"]
+    app.handle_tag("0A")
+    assert app.state == "reading" and app.book.title == "a"
+    app.handle_tag("0A")
+    assert app.playback.paused
+    app.handle_tag("0A")
+    assert not app.playback.paused
+    app.handle_tag("0B")
+    assert app.book.title == "b" and not app.playback.paused
+    app.handle_tag("FF")
+    assert app.book.title == "b"
+
+
+def test_headless_pages_follow_the_clock(headless_app):
+    app = headless_app
+    app.handle_tag("0A")
+    time.sleep(0.3)
+    app.tick_reading()
+    assert app.page == 1
+    time.sleep(0.2)
+    app.tick_reading()
+    assert app.page == 2
+
+
+JACK = "bcm2835 Headphones, bcm2835 Headphones"
+HDMI = "vc4-hdmi-0, MAI PCM i2s-hifi-0"
+
+
+@pytest.mark.parametrize("names, expected", [([HDMI, JACK], JACK), ([HDMI], None)])
+def test_pick_audio_device(monkeypatch, names, expected):
+    monkeypatch.delenv("READALONGBOX_AUDIO_DEVICE", raising=False)
+    monkeypatch.setattr(readalongbox, "get_audio_device_names", lambda _capture: names)
+    assert readalongbox.pick_audio_device() == expected
+
+
+def test_pick_audio_device_honours_override(monkeypatch):
+    monkeypatch.setenv("READALONGBOX_AUDIO_DEVICE", HDMI)
+    monkeypatch.setattr(readalongbox, "get_audio_device_names", lambda _capture: [JACK])
+    assert readalongbox.pick_audio_device() == HDMI
+
+
+def test_sigterm_stops_the_app(tmp_path):
+    import signal
+    import subprocess
+    import sys
+    env = dict(os.environ, READALONGBOX_HEADLESS="1", READALONGBOX_BOOKS_DIR=str(tmp_path),
+               SDL_AUDIODRIVER="dummy")
+    proc = subprocess.Popen([sys.executable, str(ROOT / "readalongbox.py")], env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        deadline = time.monotonic() + 10
+        for line in proc.stdout:
+            if "headless" in line or time.monotonic() > deadline:
+                break
+        time.sleep(0.5)
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=5) == -signal.SIGTERM
+    finally:
+        proc.kill()
+
+
+# Pins taken by I2C (2, 3), SPI0 (7-11), UART (14, 15) and I2S (18-21).
+RESERVED_PINS = {2, 3, 7, 8, 9, 10, 11, 14, 15, 18, 19, 20, 21}
+
+
+def test_button_pins():
+    pins = [pin for pair in readalongbox.BUTTONS.values() for pin in pair]
+    assert len(pins) == len(set(pins))
+    assert not set(pins) & RESERVED_PINS
+    assert readalongbox.BUTTON_KEYS.keys() == readalongbox.BUTTONS.keys()
+
+
+def test_led_states():
+    assert set(readalongbox.led_states(False, False, False).values()) == {"off"}
+    assert set(readalongbox.led_states(True, False, True).values()) == {"off"}
+    assert set(readalongbox.led_states(True, False, False).values()) == {"on"}
+    paused = readalongbox.led_states(True, True, False)
+    assert paused.pop("play") == "blink" and set(paused.values()) == {"on"}
+
+
+@pytest.fixture
+def mock_pins():
+    gpiozero = pytest.importorskip("gpiozero")
+    from gpiozero.pins.mock import MockFactory
+    gpiozero.Device.pin_factory = MockFactory()
+    yield gpiozero
+    gpiozero.Device.pin_factory.reset()
+    gpiozero.Device.pin_factory = None
+
+
+def press(gpiozero, name):
+    pin = gpiozero.Device.pin_factory.pin(readalongbox.BUTTONS[name][0])
+    pin.drive_low()
+    time.sleep(0.1)
+    pin.drive_high()
+    time.sleep(0.1)
+
+
+def lit(gpiozero, name):
+    return gpiozero.Device.pin_factory.pin(readalongbox.BUTTONS[name][1]).state
+
+
+def test_button_panel(mock_pins):
+    presses = queue.Queue()
+    panel = readalongbox.ButtonPanel(presses)
+    assert panel.status == "ok"
+    press(mock_pins, "next")
+    assert presses.get_nowait() == "next"
+    panel.show({"play": "on", "prev": "off", "next": "off", "stop": "off"})
+    assert lit(mock_pins, "play") and not lit(mock_pins, "stop")
+    panel.show(dict.fromkeys(readalongbox.BUTTONS, "blink"))
+    seen = set()
+    end = time.monotonic() + 1.5
+    while time.monotonic() < end and len(seen) < 2:
+        seen.add(lit(mock_pins, "stop"))
+        time.sleep(0.05)
+    assert seen == {True, False}
+    panel.close()
+
+
+def test_button_panel_without_gpio(monkeypatch, mock_pins):
+    monkeypatch.setitem(readalongbox.BUTTONS, "prev", (17, 6))  # collides with play
+    panel = readalongbox.ButtonPanel(queue.Queue())
+    assert panel.status.startswith("unavailable")
+    panel.show(dict.fromkeys(readalongbox.BUTTONS, "on"))  # no LEDs, no error
+
+
+def test_headless_buttons(mock_pins, tmp_path, monkeypatch):
+    write_book(tmp_path / "a", 'title = "a"\naudio = "audio.ogg"\nturns = [5, 10]\n'
+               'tags = ["0A"]\n')
+    monkeypatch.setenv("READALONGBOX_BOOKS_DIR", str(tmp_path))
+    monkeypatch.setattr(readalongbox, "pcsc_readers", None)
+    monkeypatch.setattr(readalongbox, "DeviceManager", None)
+    app = readalongbox.Readalongbox(headless=True)
+    try:
+        assert app.controls_status() == "ButtonPanel: ok; streamdeck not installed"
+        press(mock_pins, "play")
+        app.handle_buttons()
+        assert app.state == "shelf"  # headless, play on the shelf does nothing
+        assert not lit(mock_pins, "play")
+        app.handle_tag("0A")
+        app.handle_buttons()
+        assert lit(mock_pins, "next") and lit(mock_pins, "stop")
+        press(mock_pins, "next")
+        app.handle_buttons()
+        assert app.page == 1
+        press(mock_pins, "play")
+        app.handle_buttons()
+        assert app.playback.paused
+        press(mock_pins, "stop")
+        app.handle_buttons()
+        assert app.state == "shelf" and not lit(mock_pins, "stop")
+    finally:
+        app.playback.stop()
+        for panel in app.panels:
+            panel.close()
+        pygame.quit()
+
+
+PLAYING = readalongbox.led_states(True, False, False)
+
+
+def test_deck_icon():
+    assert readalongbox.deck_icon("play", "on", True)[0] == "pause"
+    play_color = readalongbox.ICON_COLORS["play"]
+    assert readalongbox.deck_icon("play", "blink", True) == ("play", play_color)
+    assert readalongbox.deck_icon("play", "blink", False) == ("play", readalongbox.ICON_OFF)
+    assert readalongbox.deck_icon("stop", "off", True) == ("stop", readalongbox.ICON_OFF)
+
+
+@pytest.mark.parametrize("icon", ["play", "pause", "prev", "next", "stop"])
+def test_draw_icon(icon):
+    pytest.importorskip("PIL")
+    img = readalongbox.draw_icon(icon, (255, 0, 0), 80)
+    assert img.size == (80, 80)
+    assert img.getbbox() is not None  # something was drawn
+
+
+@pytest.fixture
+def deck_panel(tmp_path):
+    """A StreamDeckPanel on the library's dummy transport, which reports one
+    of every model and accepts every write. Key images are recorded."""
+    if readalongbox.DeviceManager is None:
+        pytest.skip("needs streamdeck and Pillow")
+    presses = queue.Queue()
+    panel = readalongbox.StreamDeckPanel(presses, transport="dummy")
+    writes = []
+    panel.deck.set_key_image = lambda key, image: writes.append(key)
+    panel.presses_seen = presses
+    panel.writes = writes
+    yield panel
+    panel.close()
+
+
+def _book_with_cover(tmp_path):
+    cover = tmp_path / "cover.png"
+    surf = pygame.Surface((120, 160))
+    surf.fill((200, 50, 50))
+    pygame.image.save(surf, str(cover))
+    return Book(tmp_path, "c", tmp_path / "audio.ogg", (5.0, 9.0), cover, (), ())
+
+
+def test_deck_panel_draws_only_changes(deck_panel, tmp_path):
+    assert deck_panel.status == "Stream Deck Mini"
+    book = _book_with_cover(tmp_path)
+    deck_panel.show(PLAYING, book, 1)
+    assert sorted(deck_panel.writes) == list(readalongbox.DECK_KEYS)
+    deck_panel.writes.clear()
+    deck_panel.show(PLAYING, book, 1)
+    assert deck_panel.writes == []
+    deck_panel.show(PLAYING, book, 2)
+    assert deck_panel.writes == [1]  # the page key
+    deck_panel.writes.clear()
+    deck_panel.show(readalongbox.led_states(False, False, False), None, 0)
+    assert sorted(deck_panel.writes) == list(readalongbox.DECK_KEYS)
+
+
+def test_deck_panel_queues_control_keys(deck_panel):
+    keys = {name: key for key, name in readalongbox.DECK_KEYS.items()}
+    deck_panel._on_key(deck_panel.deck, keys["play"], True)
+    deck_panel._on_key(deck_panel.deck, keys["play"], False)  # release
+    deck_panel._on_key(deck_panel.deck, keys["cover"], True)  # not a control
+    deck_panel._on_key(deck_panel.deck, keys["next"], True)
+    seen = []
+    while not deck_panel.presses_seen.empty():
+        seen.append(deck_panel.presses_seen.get_nowait())
+    assert seen == ["play", "next"]
+
+
+def test_deck_panel_reconnects(deck_panel, monkeypatch):
+    monkeypatch.setattr(deck_panel.deck, "connected", lambda: False)
+    deck_panel.show(PLAYING, None, 0)
+    assert deck_panel.deck is None and deck_panel.status == "no deck"
+    deck_panel.show(PLAYING, None, 0)  # within RETRY_SECONDS: no attempt
+    assert deck_panel.deck is None
+    deck_panel._tried_at -= readalongbox.StreamDeckPanel.RETRY_SECONDS
+    deck_panel.show(PLAYING, None, 0)
+    assert deck_panel.status == "Stream Deck Mini"
+
+
+def test_deck_layout_covers_every_control():
+    controls = [n for n in readalongbox.DECK_KEYS.values() if n in readalongbox.BUTTONS]
+    assert sorted(controls) == sorted(readalongbox.BUTTONS)

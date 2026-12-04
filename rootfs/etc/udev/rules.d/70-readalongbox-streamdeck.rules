@@ -1,0 +1,9 @@
+# SPDX-FileCopyrightText: Simon A. F. Lund <os@safl.dk>
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+# Let the kiosk user, a member of plugdev, open Elgato Stream Decks.
+# libhidapi-libusb opens the USB device node; the hidraw line covers the
+# hidraw backend.
+SUBSYSTEM=="usb", ATTRS{idVendor}=="0fd9", MODE="0660", GROUP="plugdev"
+KERNEL=="hidraw*", ATTRS{idVendor}=="0fd9", MODE="0660", GROUP="plugdev"

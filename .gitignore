@@ -1,0 +1,47 @@
+# SPDX-FileCopyrightText: Simon A. F. Lund <os@safl.dk>
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.pyright/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Cijoe pipeline outputs
+cijoe-output/
+cijoe-archive/
+
+# Image build artifacts
+*.img
+*.img.gz
+*.img.gz.sha256
+
+# Logs
+*.log
+
+# Books are digitized recordings and scans of published read-along
+# books. They live on the USB stick and are not ours to distribute.
+/books/
+/.demo-raw/

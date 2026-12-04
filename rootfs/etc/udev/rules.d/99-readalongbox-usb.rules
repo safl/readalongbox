@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: Simon A. F. Lund <os@safl.dk>
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+# Mount the USB stick labelled READALONG whenever it is plugged in. The
+# fstab entry (noauto) defines media-readalong.mount; systemd unmounts it
+# when the stick is pulled.
+ACTION=="add", SUBSYSTEM=="block", ENV{ID_FS_LABEL}=="READALONG", ENV{SYSTEMD_WANTS}+="media-readalong.mount"
