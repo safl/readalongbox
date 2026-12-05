@@ -153,8 +153,10 @@ def test_boot_config_drops_hdmi_audio():
 def test_jack_level_is_capped():
     import re
     start = (ROOTFS / "opt/readalongbox/start.sh").read_text(encoding="utf-8")
-    levels = re.findall(r"sset PCM (-?\d+(?:\.\d+)?)dB", start)
-    assert levels and all(float(db) < 0 for db in levels)
+    levels = re.findall(r"sset PCM (-- )?(-?\d+(?:\.\d+)?)dB", start)
+    assert levels and all(float(db) < 0 for _sep, db in levels)
+    # Without "--", amixer reads -10dB as options and sets nothing.
+    assert all(sep for sep, _db in levels)
 
 
 def test_stream_deck_is_accessible_to_plugdev(script):

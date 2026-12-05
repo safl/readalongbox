@@ -39,7 +39,7 @@ fi
 # The first boot's alsactl init leaves the jack at -20 dB and alsa-restore
 # keeps it there. Pin -10 dB instead: loud enough with the speaker's knob
 # mid-way, and a ceiling on how loud it gets when a child turns it up.
-amixer -q -c Headphones sset PCM -10dB || true
+amixer -q -c Headphones sset PCM -- -10dB || true
 
 export PYTHONUNBUFFERED=1
 python3 /opt/readalongbox/readalongbox.py
