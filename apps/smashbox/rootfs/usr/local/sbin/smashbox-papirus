@@ -1,0 +1,40 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: Simon A. F. Lund <os@safl.dk>
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+# Load the PaPiRus e-ink overlay when the HAT's EEPROM names a PaPiRus HAT,
+# and remove it at shutdown. The overlay is not in config.txt because it
+# claims SPI0 and GPIO 14, 15 and 23 to 25 on every box, HAT or not. The
+# panel size cannot be read from the HAT; this is the 2.7" one.
+set -eu
+
+PANEL=e2271cs021
+FB_NAME=repaperdrmfb
+
+case "${1:-}" in
+start)
+    grep -qs '^PaPiRus ePaper HAT' /proc/device-tree/hat/product || exit 0
+    dtoverlay papirus panel="$PANEL"
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        grep -qs "^$FB_NAME\$" /sys/class/graphics/fb*/name && break
+        sleep 1
+    done
+    # Without a monitor the e-ink panel is fb0, the framebuffer fbcon
+    # draws the text console on.
+    if [ "$(cat /sys/class/graphics/fb0/name 2>/dev/null)" = "$FB_NAME" ]; then
+        for vtcon in /sys/class/vtconsole/vtcon*; do
+            if grep -qs "frame buffer" "$vtcon/name"; then
+                echo 0 > "$vtcon/bind"
+            fi
+        done
+    fi
+    ;;
+stop)
+    dtoverlay -r papirus 2>/dev/null || true
+    ;;
+*)
+    echo "usage: $0 start|stop" >&2
+    exit 2
+    ;;
+esac

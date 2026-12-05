@@ -1,0 +1,7 @@
+# SPDX-FileCopyrightText: Simon A. F. Lund <os@safl.dk>
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+# Let the kiosk user, a member of video, draw on the PaPiRus e-ink panel.
+# The repaper driver's framebuffer is otherwise root's alone.
+SUBSYSTEM=="graphics", KERNEL=="fb[0-9]*", ATTR{name}=="repaperdrmfb", GROUP="video", MODE="0660"

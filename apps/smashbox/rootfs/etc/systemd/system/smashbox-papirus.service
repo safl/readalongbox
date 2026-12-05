@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: Simon A. F. Lund <os@safl.dk>
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+# The PaPiRus e-ink HAT's display, for the app's PapirusPanel. plymouthd
+# draws on every DRM device it finds, the e-ink one included: the overlay is
+# loaded after the boot splash quits and removed before a shutdown splash
+# starts. A stopping unit is ordered before a starting one either way round,
+# so Before= covers the shutdown splashes. X and the app do not wait for
+# it; the app finds the panel when it appears.
+[Unit]
+Description=Load the PaPiRus e-ink HAT overlay when the HAT is fitted
+ConditionPathExists=/proc/device-tree/hat/product
+After=plymouth-quit-wait.service
+Before=plymouth-reboot.service plymouth-poweroff.service plymouth-halt.service plymouth-kexec.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/smashbox-papirus start
+ExecStop=/usr/local/sbin/smashbox-papirus stop
+
+[Install]
+WantedBy=multi-user.target
