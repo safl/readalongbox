@@ -650,12 +650,13 @@ def _draw_centered(draw, xy: tuple[float, float], text: str, font, fill):
 # The Pi Supply PaPiRus ePaper HAT with the 2.7" panel. Its four buttons sit
 # along the panel's top edge (y = 0); each entry is the button's BCM pin and
 # the x of its centre on the panel, measured on the test board. Left to right
-# they are the controls of the Stream Deck's bottom row.
+# they are the controls of the Stream Deck's bottom row, on pins 21, 20, 26
+# and 16 with the buttons on top.
 PAPIRUS_BUTTONS = {
-    "stop": (16, 27),
-    "prev": (26, 78),
-    "play": (20, 128),
-    "next": (21, 178),
+    "stop": (21, 27),
+    "prev": (20, 78),
+    "play": (26, 128),
+    "next": (16, 178),
 }
 PAPIRUS_PRODUCT = "PaPiRus ePaper HAT"
 PAPIRUS_FB_NAME = "repaperdrmfb"

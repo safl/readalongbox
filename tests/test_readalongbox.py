@@ -582,6 +582,8 @@ def test_papirus_buttons_follow_the_deck_controls():
     xs = sorted(readalongbox.PAPIRUS_BUTTONS, key=lambda n: readalongbox.PAPIRUS_BUTTONS[n][1])
     row = [readalongbox.DECK_KEYS[k] for k in (2, 3, 4, 5)]
     assert xs == ["stop", "prev", "play", "next"] and sorted(row) == sorted(xs)
+    # Pressing the leftmost button must do what the leftmost label says.
+    assert [readalongbox.PAPIRUS_BUTTONS[n][0] for n in xs] == [21, 20, 26, 16]
 
 
 def test_framebuffer_bytes_inverts_and_pads():
