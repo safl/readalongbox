@@ -201,3 +201,35 @@ def test_rootfs_scripts_are_executable():
     assert scripts
     for path in scripts:
         assert path.stat().st_mode & 0o111 == 0o111, path
+
+
+def test_papirus_overlay_is_loaded_by_a_service(script):
+    assert "systemctl enable readalongbox-papirus.service" in script._render_install_script()
+    unit = (ROOTFS / "etc/systemd/system/readalongbox-papirus.service").read_text(
+        encoding="utf-8")
+    assert "ExecStart=/usr/local/sbin/readalongbox-papirus start" in unit
+    assert "ExecStop=/usr/local/sbin/readalongbox-papirus stop" in unit
+    # The app opens the panel from getty@tty1; plymouthd must not see it.
+    assert "Before=getty@tty1.service" in unit
+    assert "After=plymouth-quit-wait.service" in unit
+    for splash in ("reboot", "poweroff", "halt", "kexec"):
+        assert f"plymouth-{splash}.service" in unit
+    loader = (ROOTFS / "usr/local/sbin/readalongbox-papirus").read_text(encoding="utf-8")
+    assert "dtoverlay papirus panel=\"$PANEL\"" in loader
+    assert "PANEL=e2271cs021" in loader
+    # The config.txt fragment must not load it for every box.
+    assert "papirus" not in (ROOTFS / "boot/firmware/readalongbox.txt").read_text(
+        encoding="utf-8")
+
+
+def test_papirus_framebuffer_is_accessible_to_video():
+    rule = (ROOTFS / "etc/udev/rules.d/70-readalongbox-papirus.rules").read_text(
+        encoding="utf-8")
+    assert 'ATTR{name}=="repaperdrmfb", GROUP="video", MODE="0660"' in rule
+
+
+def test_papirus_loader_matches_the_app(script):
+    import readalongbox
+    loader = (ROOTFS / "usr/local/sbin/readalongbox-papirus").read_text(encoding="utf-8")
+    assert f"FB_NAME={readalongbox.PAPIRUS_FB_NAME}" in loader
+    assert f"'^{readalongbox.PAPIRUS_PRODUCT}'" in loader

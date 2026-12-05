@@ -13,9 +13,10 @@ in the printed book. Books are read from a USB stick, see books_roots().
 
 Without a display (READALONGBOX_HEADLESS=1), a book's tag starts it, the same
 tag again pauses and resumes it, and an unknown tag plays a short two-tone
-sound. A Stream Deck Mini, see DECK_KEYS, or arcade buttons on GPIO, see
-BUTTONS, play/pause, turn pages and stop; their icons or lamps light when
-pressing them does something. The Stream Deck also shows the cover and page.
+sound. A Stream Deck Mini, see DECK_KEYS, a PaPiRus e-ink HAT, see
+PAPIRUS_BUTTONS, or arcade buttons on GPIO, see BUTTONS, play/pause, turn
+pages and stop; their icons or lamps light when pressing them does
+something. The Stream Deck and the PaPiRus also show the cover and page.
 
 Supervisor gate to exit:
     * hold the top-left corner for ~2 seconds, OR
@@ -89,7 +90,11 @@ except ImportError:
     gpiozero = None  # type: ignore[assignment]
 
 try:
-    from PIL import Image, ImageDraw, ImageFont  # noqa: E402
+    from PIL import Image, ImageDraw, ImageFont, ImageOps  # noqa: E402
+except ImportError:
+    Image = None  # type: ignore[assignment]
+
+try:
     from StreamDeck.DeviceManager import DeviceManager  # noqa: E402
     from StreamDeck.ImageHelpers import PILHelper  # noqa: E402
 except ImportError:
@@ -633,6 +638,176 @@ def _draw_centered(draw, xy: tuple[float, float], text: str, font, fill):
         draw.text(xy, text, font=font, fill=fill)
 
 
+# The Pi Supply PaPiRus ePaper HAT with the 2.7" panel. Its four buttons sit
+# along the panel's top edge (y = 0); each entry is the button's BCM pin and
+# the x of its centre on the panel, measured on the test board. Left to right
+# they are the controls of the Stream Deck's bottom row.
+PAPIRUS_BUTTONS = {
+    "stop": (16, 27),
+    "prev": (26, 78),
+    "play": (20, 128),
+    "next": (21, 178),
+}
+PAPIRUS_PRODUCT = "PaPiRus ePaper HAT"
+PAPIRUS_FB_NAME = "repaperdrmfb"
+HAT_DIR = Path("/proc/device-tree/hat")
+GRAPHICS_DIR = Path("/sys/class/graphics")
+PAPIRUS_ICON = 40
+
+
+def papirus_hat_present(hat_dir: Path | None = None) -> bool:
+    """Whether the HAT EEPROM, as the firmware reads it, names a PaPiRus."""
+    try:
+        product = ((hat_dir or HAT_DIR) / "product").read_bytes()
+    except OSError:
+        return False
+    return product.rstrip(b"\0").decode(errors="replace").startswith(PAPIRUS_PRODUCT)
+
+
+def papirus_frame(states: dict[str, str], book: Book | None, page: int,
+                  pressed: str | None, size: tuple[int, int]):
+    """The panel's picture as a 1-bit PIL image: a control icon under each
+    button, the last button pressed inverted, and the cover and page."""
+    w, h = size
+    img = Image.new("L", size, 255)
+    for name, (_pin, x) in PAPIRUS_BUTTONS.items():
+        icon, _ = deck_icon(name, states[name], True)
+        shade = 255 if states[name] != "off" else 110
+        cell = draw_icon(icon, (shade,) * 3, PAPIRUS_ICON).convert("L")
+        if name != pressed:
+            cell = ImageOps.invert(cell)
+        img.paste(cell, (x - PAPIRUS_ICON // 2, 2))
+    draw = ImageDraw.Draw(img)
+    top = PAPIRUS_ICON + 6
+    draw.line([(0, top), (w, top)], fill=0)
+    if book is None:
+        _draw_centered(draw, (w / 2, (top + h) / 2 - 12), "readalongbox", _deck_font(22), 0)
+        _draw_centered(draw, (w / 2, (top + h) / 2 + 16), "Place a book on the reader",
+                       _deck_font(13), 0)
+        return img.convert("1")
+    box = (w * 2 // 5, h - top - 8)
+    if book.cover is not None:
+        try:
+            cover = Image.open(book.cover).convert("L")
+            cover = cover.resize(fit(*cover.size, *box))
+            img.paste(cover, (4 + (box[0] - cover.width) // 2, top + 4))
+        except OSError as e:
+            print(f"[papirus] {book.cover}: {e}", flush=True)
+    right = (box[0] + 8 + w) / 2
+    title_font = _deck_font(14)
+    title = wrap_words(book.title, title_font.getlength, w - box[0] - 16)[:2]
+    for i, line in enumerate(title):
+        _draw_centered(draw, (right, top + 14 + i * 17), line, title_font, 0)
+    _draw_centered(draw, (right, top + 72), str(page + 1), _deck_font(44), 0)
+    _draw_centered(draw, (right, top + 108), f"/ {book.page_count}", _deck_font(18), 0)
+    return img.convert("1")
+
+
+def framebuffer_bytes(img, stride: int) -> bytes:
+    """``img`` as XRGB8888 rows of ``stride`` bytes. The repaper driver
+    shows XRGB white as black on the PaPiRus 2.7" panel, so the picture
+    is inverted to show as drawn."""
+    w, h = img.size
+    row = w * 4
+    data = ImageOps.invert(img.convert("L")).convert("RGB").tobytes("raw", "BGRX")
+    if stride == row:
+        return data
+    pad = bytes(stride - row)
+    return b"".join(data[y * row:(y + 1) * row] + pad for y in range(h))
+
+
+class PapirusPanel:
+    """The PaPiRus HAT as a control panel, laid out as the Stream Deck's
+    control row: four buttons, with the icons, cover and page number on the
+    e-ink panel. The panel is the framebuffer of the kernel's repaper
+    driver, which readalongbox-papirus.service loads at boot; one that
+    appears after start is found within RETRY_SECONDS. Every press redraws
+    the panel, so a press shows even where it changes nothing else."""
+
+    RETRY_SECONDS = 5.0
+
+    def __init__(self, presses: queue.Queue, graphics_dir: Path | None = None,
+                 dev_dir: Path = Path("/dev")):
+        self.presses = presses
+        self.graphics_dir = graphics_dir or GRAPHICS_DIR
+        self.dev_dir = dev_dir
+        self.fb: Path | None = None
+        self.stride = 0
+        self.size = (0, 0)
+        self._buttons: list = []
+        self._pressed: tuple[str | None, int] = (None, 0)
+        self._shown: tuple | None = None
+        self._tried_at = 0.0
+        self.buttons_status = "ok"
+        try:
+            for name, (pin, _x) in PAPIRUS_BUTTONS.items():
+                # The HAT pulls the button lines up and a press pulls them
+                # low. On the test board presses did not register with the
+                # Pi's pull-up enabled and did with its pull-down, so the
+                # device is active-high and a press is a deactivation.
+                button = gpiozero.DigitalInputDevice(pin, pull_up=False, bounce_time=0.05)
+                button.when_deactivated = lambda name=name: self._on_press(name)
+                self._buttons.append(button)
+        except Exception as e:  # no GPIO on this machine, or a pin is taken
+            self._close_buttons()
+            self.buttons_status = f"buttons unavailable ({type(e).__name__}: {e})"
+        self._find_display()
+
+    @property
+    def status(self) -> str:
+        display = f"{self.size[0]}x{self.size[1]}" if self.fb else "no display"
+        return f"{display}, {self.buttons_status}"
+
+    def _on_press(self, name: str):
+        self._pressed = (name, self._pressed[1] + 1)
+        self.presses.put(name)
+
+    def _find_display(self):
+        self._tried_at = time.monotonic()
+        for d in sorted(self.graphics_dir.glob("fb*")):
+            try:
+                if (d / "name").read_text().strip() != PAPIRUS_FB_NAME:
+                    continue
+                self.stride = int((d / "stride").read_text())
+                w, h = (d / "virtual_size").read_text().strip().split(",")
+            except (OSError, ValueError):
+                continue
+            self.size = (int(w), int(h))
+            self.fb = self.dev_dir / d.name
+            self._shown = None
+            print(f"[papirus] {self.fb} {self.size[0]}x{self.size[1]}", flush=True)
+            return
+
+    def show(self, states: dict[str, str], book: Book | None = None, page: int = 0):
+        if self.fb is None:
+            if time.monotonic() - self._tried_at >= self.RETRY_SECONDS:
+                self._find_display()
+            if self.fb is None:
+                return
+        pressed = self._pressed
+        want = (tuple(states.items()), book.path if book else None, page, pressed)
+        if want == self._shown:
+            return
+        frame = papirus_frame(states, book, page, pressed[0], self.size)
+        try:
+            with open(self.fb, "wb") as f:
+                f.write(framebuffer_bytes(frame, self.stride))
+        except OSError as e:
+            print(f"[papirus] {self.fb}: {e}", flush=True)
+            self.fb = None
+            return
+        self._shown = want
+
+    def _close_buttons(self):
+        for button in self._buttons:
+            button.close()
+        self._buttons.clear()
+
+    def close(self):
+        # The e-ink panel keeps its picture without power.
+        self._close_buttons()
+
+
 # ---------------------------------------------------------------------------
 # Playback
 # ---------------------------------------------------------------------------
@@ -802,10 +977,18 @@ class Readalongbox:
         else:
             self.panels.append(StreamDeckPanel(self.presses, os.environ.get(
                 "READALONGBOX_DECK_TRANSPORT") or None))
+        papirus = papirus_hat_present()
         if gpiozero is None:
             self.panel_notes.append("gpiozero not installed")
+        elif papirus:
+            self.panel_notes.append("ButtonPanel: off, the PaPiRus HAT uses GPIO 23 and 26")
         else:
             self.panels.append(ButtonPanel(self.presses))
+        if papirus:
+            if Image is None:
+                self.panel_notes.append("PaPiRus HAT: Pillow not installed")
+            else:
+                self.panels.append(PapirusPanel(self.presses))
         print(f"[init] controls: {self.controls_status()}", flush=True)
 
         self.tag_reader = None

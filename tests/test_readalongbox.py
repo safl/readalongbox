@@ -411,3 +411,129 @@ def test_deck_panel_reconnects(deck_panel, monkeypatch):
 def test_deck_layout_covers_every_control():
     controls = [n for n in readalongbox.DECK_KEYS.values() if n in readalongbox.BUTTONS]
     assert sorted(controls) == sorted(readalongbox.BUTTONS)
+
+
+def test_papirus_hat_present(tmp_path):
+    assert not readalongbox.papirus_hat_present(tmp_path)
+    (tmp_path / "product").write_bytes(b"PaPiRus ePaper HAT v1.91\0")
+    assert readalongbox.papirus_hat_present(tmp_path)
+    (tmp_path / "product").write_bytes(b"Inky Impression\0")
+    assert not readalongbox.papirus_hat_present(tmp_path)
+
+
+def test_papirus_buttons_follow_the_deck_controls():
+    pins = [pin for pin, _x in readalongbox.PAPIRUS_BUTTONS.values()]
+    assert len(pins) == len(set(pins)) == len(readalongbox.BUTTONS)
+    assert readalongbox.PAPIRUS_BUTTONS.keys() == readalongbox.BUTTONS.keys()
+    # Left to right as the deck's control row: stop, prev, play, next.
+    xs = sorted(readalongbox.PAPIRUS_BUTTONS, key=lambda n: readalongbox.PAPIRUS_BUTTONS[n][1])
+    row = [readalongbox.DECK_KEYS[k] for k in (2, 3, 4, 5)]
+    assert xs == ["stop", "prev", "play", "next"] and sorted(row) == sorted(xs)
+
+
+def test_framebuffer_bytes_inverts_and_pads():
+    Image = pytest.importorskip("PIL.Image")
+    white = Image.new("1", (3, 2), 1)
+    data = readalongbox.framebuffer_bytes(white, 16)
+    assert len(data) == 16 * 2
+    assert data[:12] == bytes(12)  # white is written as XRGB black
+    black = readalongbox.framebuffer_bytes(Image.new("1", (3, 2), 0), 12)
+    assert black[:3] == b"\xff\xff\xff"
+
+
+def _icon_cell(frame, name):
+    x = readalongbox.PAPIRUS_BUTTONS[name][1]
+    half = readalongbox.PAPIRUS_ICON // 2
+    cell = frame.crop((x - half, 2, x + half, 2 + 2 * half)).convert("L")
+    return sum(cell.tobytes()) / (4 * half * half)  # mean, 0 black to 255 white
+
+
+def test_papirus_frame(tmp_path):
+    pytest.importorskip("PIL")
+    size = (264, 176)
+    shelf = readalongbox.papirus_frame(readalongbox.led_states(False, False, False),
+                                       None, 0, None, size)
+    assert shelf.size == size and shelf.mode == "1"
+    pressed = readalongbox.papirus_frame(PLAYING, _book_with_cover(tmp_path), 1, "next", size)
+    assert _icon_cell(pressed, "next") < 128 < _icon_cell(pressed, "prev")
+
+
+@pytest.fixture
+def papirus(tmp_path, mock_pins):
+    """A PapirusPanel on mock pins, with a fake sysfs and a regular file as
+    the framebuffer device."""
+    pytest.importorskip("PIL")
+    graphics, dev = tmp_path / "graphics", tmp_path / "dev"
+    dev.mkdir()
+    fb = graphics / "fb0"
+    fb.mkdir(parents=True)
+    (fb / "name").write_text("repaperdrmfb\n")
+    (fb / "stride").write_text("1056\n")
+    (fb / "virtual_size").write_text("264,176\n")
+    (dev / "fb0").write_bytes(b"")
+    presses = queue.Queue()
+    panel = readalongbox.PapirusPanel(presses, graphics, dev)
+    for pin, _x in readalongbox.PAPIRUS_BUTTONS.values():
+        mock_pins.Device.pin_factory.pin(pin).drive_high()  # the HAT's pull-ups
+    panel.presses_seen = presses
+    panel.fb_file = dev / "fb0"
+    yield panel
+    panel.close()
+
+
+def click(gpiozero, name):
+    pin = gpiozero.Device.pin_factory.pin(readalongbox.PAPIRUS_BUTTONS[name][0])
+    pin.drive_low()
+    time.sleep(0.1)
+    pin.drive_high()
+    time.sleep(0.1)
+
+
+def test_papirus_panel_draws_changes_and_presses(papirus, mock_pins):
+    assert papirus.status == "264x176, ok"
+    papirus.show(PLAYING, None, 0)
+    assert papirus.fb_file.stat().st_size == 1056 * 176
+    papirus.fb_file.write_bytes(b"")
+    papirus.show(PLAYING, None, 0)
+    assert papirus.fb_file.stat().st_size == 0  # unchanged, not redrawn
+    click(mock_pins, "prev")
+    assert papirus.presses_seen.get_nowait() == "prev"
+    assert papirus.presses_seen.empty()
+    papirus.show(PLAYING, None, 0)
+    assert papirus.fb_file.stat().st_size == 1056 * 176  # a press redraws
+
+
+def test_papirus_panel_finds_a_late_display(papirus, tmp_path):
+    (tmp_path / "graphics" / "fb0" / "name").write_text("vc4drmfb\n")
+    panel = readalongbox.PapirusPanel(queue.Queue(), tmp_path / "graphics", tmp_path / "dev")
+    try:
+        assert panel.status.startswith("no display")
+        (tmp_path / "graphics" / "fb0" / "name").write_text("repaperdrmfb\n")
+        panel.show(PLAYING, None, 0)  # within RETRY_SECONDS: no attempt
+        assert panel.fb is None
+        panel._tried_at -= readalongbox.PapirusPanel.RETRY_SECONDS
+        panel.show(PLAYING, None, 0)
+        assert panel.fb == tmp_path / "dev" / "fb0"
+    finally:
+        panel.close()
+
+
+def test_papirus_hat_replaces_the_arcade_buttons(mock_pins, tmp_path, monkeypatch):
+    pytest.importorskip("PIL")
+    hat = tmp_path / "hat"
+    hat.mkdir()
+    (hat / "product").write_bytes(b"PaPiRus ePaper HAT v1.91\0")
+    monkeypatch.setattr(readalongbox, "HAT_DIR", hat)
+    monkeypatch.setattr(readalongbox, "GRAPHICS_DIR", tmp_path / "graphics")
+    monkeypatch.setenv("READALONGBOX_BOOKS_DIR", str(tmp_path / "books"))
+    monkeypatch.setattr(readalongbox, "pcsc_readers", None)
+    monkeypatch.setattr(readalongbox, "DeviceManager", None)
+    app = readalongbox.Readalongbox(headless=True)
+    try:
+        assert [type(p).__name__ for p in app.panels] == ["PapirusPanel"]
+        assert "ButtonPanel: off" in app.controls_status()
+    finally:
+        app.playback.stop()
+        for panel in app.panels:
+            panel.close()
+        pygame.quit()

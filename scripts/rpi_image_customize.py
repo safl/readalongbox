@@ -517,12 +517,13 @@ def _render_install_script() -> str:
         touch /etc/cloud/cloud-init.disabled
 
         echo "[chroot] enabling getty@tty1, getty@tty2 rescue, sshd, "\
-"NetworkManager, wifi-unblock, pcscd"
+"NetworkManager, wifi-unblock, papirus, pcscd"
         systemctl enable getty@tty1.service
         systemctl enable getty@tty2.service
         systemctl enable ssh.service
         systemctl enable NetworkManager.service 2>/dev/null || true
         systemctl enable readalongbox-wifi-unblock.service
+        systemctl enable readalongbox-papirus.service
         systemctl enable pcscd.socket
 
         # Sanity check: autologin drop-in must exist with our user.

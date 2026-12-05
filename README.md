@@ -16,8 +16,8 @@ book plays, either the scanned page, turned at each chime, or the cover with a
 page counter. Without a monitor it runs audio-only: a book's tag starts it,
 the same tag again pauses and resumes it, and a tag that no book lists plays
 a short two-tone sound. A Stream Deck Mini pauses, turns pages and stops,
-and shows the cover and page number, with or without a monitor. Arcade
-buttons on GPIO work as well.
+and shows the cover and page number, with or without a monitor. A PaPiRus
+e-ink HAT or arcade buttons on GPIO work as well.
 
 The repository also builds a Raspberry Pi OS Trixie image for a Pi 4 that boots
 straight into the player. Sound goes out the 3.5 mm jack to a powered
@@ -41,6 +41,22 @@ The play key shows pause while a book plays, and blinks while it is paused.
 Control keys are dimmed when pressing them would do nothing. A deck plugged
 in after start is found within five seconds. The key layout is `DECK_KEYS`
 in `readalongbox.py`.
+
+## PaPiRus e-ink HAT
+
+A Pi Supply PaPiRus ePaper HAT with the 2.7" panel works as the Stream
+Deck's control row. With the box turned so that the HAT's four buttons are
+on top, they are, left to right, stop, prev, play and next, and the panel
+shows each button's icon below it, then the cover and page number. Every
+press redraws the panel with the pressed button's icon inverted; a redraw
+takes a few seconds.
+
+The image loads the HAT's overlay, `papirus` with `panel=e2271cs021`, only
+when the HAT's EEPROM names a PaPiRus, from
+`readalongbox-papirus.service`. The HAT uses GPIO 23 and 26, which the
+arcade buttons use too, so the arcade buttons are off while the HAT is
+fitted. The pins and the buttons' positions on the panel are set in
+`PAPIRUS_BUTTONS` in `readalongbox.py`.
 
 ## Arcade buttons
 
