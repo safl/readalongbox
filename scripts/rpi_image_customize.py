@@ -480,6 +480,10 @@ def _render_install_script() -> str:
         if ! id pi >/dev/null 2>&1; then
             useradd --create-home --shell /bin/bash pi
         fi
+        # Pi OS ships pi with a nologin shell and an sshd banner, both
+        # meant to stay until userconfig.service runs; it is masked.
+        usermod --shell /bin/bash pi
+        rm -f /etc/ssh/sshd_config.d/rename_user.conf
         chpasswd -e < /tmp/pi-creds
         for g in sudo adm audio video render input plugdev dialout users; do
             if getent group "$g" >/dev/null; then

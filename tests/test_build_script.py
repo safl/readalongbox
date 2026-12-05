@@ -170,6 +170,16 @@ def test_install_script_disables_cloud_init(script):
     assert "systemctl mask userconfig.service" in install
 
 
+def test_pi_user_gets_a_login_shell(script):
+    # Pi OS already has pi, with /usr/sbin/nologin, so setting the shell
+    # inside the useradd branch would not reach it.
+    install = script._render_install_script()
+    created = install.index("useradd --create-home --shell /bin/bash pi")
+    branch_end = install.index("fi\n", created)
+    assert install.index("usermod --shell /bin/bash pi\n") > branch_end
+    assert "rm -f /etc/ssh/sshd_config.d/rename_user.conf\n" in install
+
+
 def test_cloud_init_seeds_are_removed(script, monkeypatch, tmp_path):
     monkeypatch.setattr(script, "_run_sudo", subprocess.call)
     for name in (*script.CLOUD_INIT_SEEDS, "config.txt", "cmdline.txt"):
