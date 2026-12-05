@@ -2,50 +2,74 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-# readalongbox kiosk image, Raspberry Pi 4 (arm64) variant
+# Kiosk images, Raspberry Pi 4 (arm64)
 #
-# Customises Raspberry Pi OS Lite arm64 into a flashable readalongbox
-# kiosk SD-card image. Mounts the upstream image via losetup, chroots
-# into it via qemu-aarch64-static, applies the rootfs/ overlay, runs
-# apt install + user creation + service enables, then re-compresses.
+# One Raspberry Pi OS Lite bake holds every app below; each app is then
+# derived from it as its own flashable image, which differs from the
+# bake only in /etc/default/kiosk, the app's enabled units and the
+# version marker. See scripts/rpi_image_customize.py.
 #
 # Build host requirements (Debian/Ubuntu package names):
 #   qemu-user-static binfmt-support sudo parted losetup gzip xz-utils
-#   curl openssl e2fsprogs
+#   curl openssl e2fsprogs systemd
 #   (Ubuntu 26.04+: qemu-user-binfmt instead of qemu-user-static)
 #
 # Usage:
 #   make image
 # (or, directly: cijoe tasks/build.yaml --monitor -c configs/rpi.toml)
 
-[readalongbox]
+[kiosk]
 # Password baked into the `pi` rescue user (SSH + sudo). Override for
-# production deploys. The `readalongbox` kiosk user has no password.
-pi_password = "readalongbox"
+# production deploys. The `kiosk` autologin user has no password.
+pi_password = "kiosk"
 
 # Wifi regulatory country. Without this, the radio is soft-blocked by
-# rfkill on first boot and wifi is invisible in nmtui until the
-# readalongbox-wifi-unblock.service sets it.
+# rfkill on first boot and wifi is invisible in nmtui until
+# kiosk-wifi-unblock.service sets it.
 wifi_country = "DK"
+
+# Per app: the script copied to /opt/<app>/<app>.py, its rootfs overlay,
+# more trees to copy, the apt packages it needs on top of the base, fstab
+# lines, units enabled in its derived image only, whether it runs without
+# a monitor, and the derived image's paths.
+[kiosk.apps.smashbox]
+script = "apps/smashbox/smashbox.py"
+rootfs = "apps/smashbox/rootfs"
+copy = [["apps/smashbox/assets/sounds", "/opt/smashbox/sounds"]]
+packages = ["python3-numpy"]
+units = ["smashbox-cpu-perf.service"]
+headless_ok = false
+gz_path = "{{ local.env.HOME }}/system_imaging/disk/smashbox-rpi-arm64.img.gz"
+
+[kiosk.apps.readalongbox]
+script = "apps/readalongbox/readalongbox.py"
+rootfs = "apps/readalongbox/rootfs"
+packages = ["pcscd", "libccid", "python3-pyscard", "polkitd", "python3-elgato-streamdeck",
+            "python3-pil"]
+# The USB stick holding the books. noauto: the udev rule in the app's
+# rootfs starts the mount when a stick with this label appears. ro:
+# pulling the stick out while it is mounted cannot corrupt it.
+fstab = ["LABEL=READALONG /media/readalong auto ro,noauto,nofail 0 0"]
+units = ["pcscd.socket"]
+headless_ok = true
+gz_path = "{{ local.env.HOME }}/system_imaging/disk/readalongbox-rpi-arm64.img.gz"
 
 [cijoe.workflow]
 fail_fast = true
 
-[system-imaging.images.readalongbox-rpi-arm64]
+[system-imaging.images.kiosk-rpi-arm64]
 # Pinned Pi OS Lite arm64 release. The rest of the pipeline (partition
 # layout, apt package names, plymouth theme) is tested against this
 # exact one; bump the URL deliberately, not casually.
 source.url = "https://downloads.raspberrypi.com/raspios_lite_arm64/images/raspios_lite_arm64-2026-12-04/2026-12-04-raspios-trixie-arm64-lite.img.xz"
 source.path = "{{ local.env.HOME }}/system_imaging/cloud/2026-12-04-raspios-trixie-arm64-lite.img.xz"
 
-# Raw image path during build.
-disk.raw_path = "{{ local.env.HOME }}/system_imaging/disk/readalongbox-rpi-arm64.img"
+# The baked image every app is derived from; not published.
+disk.raw_path = "{{ local.env.HOME }}/system_imaging/disk/kiosk-rpi-arm64.img"
 
 # Image grown to this size before customisation so X11 + pygame +
 # pcscd + apt cache during install have room. The base Pi OS Lite
 # image is ~2.5 GiB; 5 GiB leaves comfortable headroom.
 disk.target_size_gib = 5
 
-# Final dd-able artefact.
-publish.gz_path = "{{ local.env.HOME }}/system_imaging/disk/readalongbox-rpi-arm64.img.gz"
 publish.gzip_level = 9

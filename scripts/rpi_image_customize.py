@@ -3,42 +3,53 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 """
-Customise Raspberry Pi OS Lite arm64 into a readalongbox kiosk image
-====================================================================
+Bake Raspberry Pi OS Lite arm64 into kiosk images, one per app
+==============================================================
+
+One bake holds every app in the ``kiosk.apps`` table of the config; each
+app is then derived from the baked image as its own flashable image.
+
+Bake, into ``disk.raw_path``:
 
 1. Download the upstream Pi OS Lite arm64 ``.img.xz`` (cached under
    ``~/system_imaging/cloud/``).
 2. Decompress + grow the raw image to ``disk.target_size_gib``.
 3. ``losetup --partscan`` the raw image; ``parted resizepart`` p2 to
    fill the new space; ``e2fsck`` + ``resize2fs`` on the rootfs.
-4. Mount root + ``boot/firmware``; bind-mount ``/proc /sys /dev``.
-5. ``cp -a rootfs/.`` over the mounted rootfs (autologin getty,
-   systemd units, ``readalongbox-wifi-unblock``, the USB-stick udev rule,
-   the pcscd polkit rule, ``/home/readalongbox/.bash_profile``,
-   ``/opt/readalongbox/start.sh``).
-6. Drop ``readalongbox.py`` from the repo root into
-   ``/opt/readalongbox/readalongbox.py``.
-7. Boot-partition housekeeping (idempotent):
+4. Mount root + ``boot/firmware``.
+5. Copy the shared ``rootfs/`` overlay (autologin getty, the kiosk
+   user's ``.bash_profile``, the PaPiRus loader, wifi unblock, the X
+   config), then each app's overlay, its script as
+   ``/opt/<app>/<app>.py`` and the trees in its ``copy`` list.
+6. Boot-partition housekeeping (idempotent):
      * comment out the stock ``vc4-kms-v3d`` overlay and append the HDMI
        and audio fragment to ``config.txt`` with begin/end markers.
      * append quiet/plymouth flags to ``cmdline.txt``.
      * ``touch ssh`` to enable sshd at first boot.
      * remove the cloud-init seed files (``CLOUD_INIT_SEEDS``); the
        install script disables cloud-init.
-8. Generate the ``pi`` user password hash on the host via
+7. Generate the ``pi`` user password hash on the host via
    ``openssl passwd -6`` and hand it to the chroot via ``/tmp/pi-creds``.
-9. Drop a static ``qemu-aarch64`` into the chroot, then ``chroot`` in
-   and run the install script: apt packages, ``readalongbox`` kiosk
-   user, ``pi`` rescue user, the fstab entry for the USB stick,
-   cloud-init disabled, service enables, image slimming.
-10. Tear down mounts, detach the loop device, gzip the raw image,
-    write a sha256 manifest.
+8. Bind-mount ``/proc /sys /dev``, drop a static ``qemu-aarch64`` into
+   the chroot, then ``chroot`` in and run the install script: apt
+   packages for the base and every app, the ``kiosk`` autologin user,
+   the ``pi`` rescue user, the apps' fstab lines, cloud-init disabled,
+   the shared units enabled, image slimming.
+9. Zero the free space and tear down.
+
+Derive, per app, into ``<gz_path>`` without the ``.gz``:
+
+1. Copy the baked image and mount it.
+2. Write ``/etc/default/kiosk``, which names the app the kiosk user's
+   ``.bash_profile`` starts, enable the app's ``units`` with the host's
+   ``systemctl --root``, and write the version markers.
+3. Unmount, gzip, write a sha256 manifest, remove the raw copy.
 
 Build-host requirements:
     amd64 Linux with ``binfmt_misc`` + a static ``qemu-aarch64``
     (``qemu-user-static``, or ``qemu-user-binfmt`` on Ubuntu 26.04+),
     passwordless sudo, ``losetup parted e2fsprogs xz-utils gzip
-    openssl curl``.
+    openssl curl systemctl``.
 
 Retargetable: False
 """
@@ -55,12 +66,14 @@ import subprocess
 import textwrap
 from argparse import ArgumentParser
 from pathlib import Path
+from typing import NamedTuple
 
 from cijoe.core.misc import download
 
-IMAGE_NAME = "readalongbox-rpi-arm64"
+IMAGE_NAME = "kiosk-rpi-arm64"
+MOUNT_DIR = Path("/tmp/kiosk-rpi-mnt")
 
-# Apt packages installed inside the arm64 chroot.
+# Apt packages every image gets; each app adds its own ``packages``.
 APT_PACKAGES = (
     "xserver-xorg-core",
     "xserver-xorg-input-libinput",
@@ -71,14 +84,8 @@ APT_PACKAGES = (
     "unclutter",
     "sudo",
     "python3-pygame",
-    "pcscd",
-    "libccid",
-    "python3-pyscard",
-    "polkitd",
     "python3-gpiozero",
     "python3-lgpio",
-    "python3-elgato-streamdeck",
-    "python3-pil",
     "fonts-dejavu-core",
     "ca-certificates",
     "less",
@@ -90,26 +97,74 @@ APT_PACKAGES = (
     "plymouth-themes",
 )
 
-# Quiet-boot cmdline append. The ``readalongbox-quiet`` sentinel is what
-# we grep for to keep ``_edit_cmdline`` idempotent.
+# Groups of the kiosk user: input devices, sound, GPU, the PaPiRus
+# framebuffer (video), the Stream Deck (plugdev), GPIO.
+KIOSK_GROUPS = "audio video render input tty plugdev dialout gpio"
+
+# Quiet-boot cmdline append. The ``kiosk-quiet`` sentinel is what we grep
+# for to keep ``_edit_cmdline`` idempotent.
 QUIET_CMDLINE = (
     "quiet loglevel=0 vt.global_cursor_default=0 logo.nologo "
     "systemd.show_status=0 splash plymouth.ignore-serial-consoles "
-    "readalongbox-quiet"
+    "kiosk-quiet"
 )
-
-
-# The USB stick holding the books. noauto: the udev rule in rootfs/ starts
-# the mount when a stick with this label appears. ro: pulling the stick
-# out while it is mounted cannot corrupt it.
-USB_MOUNTPOINT = "/media/readalong"
-FSTAB_LINE = f"LABEL=READALONG {USB_MOUNTPOINT} auto ro,noauto,nofail 0 0"
 
 # Pi OS Trixie configures first boot with cloud-init from these files on
 # the boot partition. Its default config would lock the password of the
 # ``pi`` user the build creates and set the hostname, so the build
 # disables cloud-init and removes the seeds, which would have no effect.
 CLOUD_INIT_SEEDS = ("user-data", "meta-data", "network-config")
+
+_NAME_RE = re.compile(r"^[a-z][a-z0-9-]*$")
+
+
+class App(NamedTuple):
+    """One entry of the ``kiosk.apps`` config table. A NamedTuple rather
+    than a dataclass, because cijoe loads this script without an entry in
+    sys.modules, which dataclasses need."""
+
+    name: str
+    script: Path
+    gz_path: Path
+    rootfs: Path | None = None
+    copy: tuple[tuple[Path, str], ...] = ()
+    packages: tuple[str, ...] = ()
+    fstab: tuple[str, ...] = ()
+    units: tuple[str, ...] = ()
+    headless_ok: bool = False
+
+
+def load_apps(table: dict, repo_root: Path) -> list[App]:
+    """The apps of the ``kiosk.apps`` table; raises ValueError naming the
+    first entry that is incomplete or points at a missing file."""
+    if not table:
+        raise ValueError("kiosk.apps is empty")
+    apps = []
+    for name, conf in table.items():
+        if not _NAME_RE.match(name):
+            raise ValueError(f"kiosk.apps.{name}: not a valid app name")
+        for key in ("script", "gz_path"):
+            if key not in conf:
+                raise ValueError(f"kiosk.apps.{name}: {key} is missing")
+        app = App(
+            name=name,
+            script=repo_root / conf["script"],
+            gz_path=Path(conf["gz_path"]),
+            rootfs=repo_root / conf["rootfs"] if "rootfs" in conf else None,
+            copy=tuple((repo_root / src, dst) for src, dst in conf.get("copy", [])),
+            packages=tuple(conf.get("packages", [])),
+            fstab=tuple(conf.get("fstab", [])),
+            units=tuple(conf.get("units", [])),
+            headless_ok=bool(conf.get("headless_ok", False)),
+        )
+        for path in [app.script, *([app.rootfs] if app.rootfs else []),
+                     *(src for src, _dst in app.copy)]:
+            if not path.exists():
+                raise ValueError(f"kiosk.apps.{name}: {path} does not exist")
+        if not app.gz_path.name.endswith(".img.gz"):
+            raise ValueError(f"kiosk.apps.{name}: gz_path must end in .img.gz")
+        apps.append(app)
+    return apps
 
 
 def add_args(parser: ArgumentParser):
@@ -125,28 +180,27 @@ def main(args, cijoe):
         log.error(f"Image {IMAGE_NAME!r} not found in cijoe config")
         return errno.EINVAL
 
-    sib = cijoe.getconf("readalongbox", {})
-    pi_password = sib.get("pi_password", "readalongbox")
-    wifi_country = sib.get("wifi_country", "DK")
+    kiosk = cijoe.getconf("kiosk", {})
+    pi_password = kiosk.get("pi_password", "kiosk")
+    wifi_country = kiosk.get("wifi_country", "DK")
 
     repo_root = Path.cwd()
     rootfs_dir = repo_root / "rootfs"
-    app_path = repo_root / "readalongbox.py"
     if not rootfs_dir.exists():
         log.error(f"Missing rootfs overlay tree: {rootfs_dir}")
         return errno.ENOENT
-    if not app_path.exists():
-        log.error(f"Missing readalongbox.py at {app_path}")
-        return errno.ENOENT
-
-    app_version = _extract_app_version(app_path)
-    log.info(f"Building readalongbox v{app_version}")
+    try:
+        apps = load_apps(kiosk.get("apps", {}), repo_root)
+        version = repo_version(apps)
+    except ValueError as e:
+        log.error(str(e))
+        return errno.EINVAL
+    log.info(f"Building kiosk v{version}: {', '.join(a.name for a in apps)}")
 
     source_url = image["source"]["url"]
     source_path = Path(image["source"]["path"])
     raw_path = Path(image["disk"]["raw_path"])
     target_size_gib = int(image["disk"]["target_size_gib"])
-    gz_path = Path(image["publish"]["gz_path"])
     gzip_level = int(image["publish"].get("gzip_level", 9))
 
     # 1. Download (cached).
@@ -173,42 +227,54 @@ def main(args, cijoe):
     if _run(["truncate", "--size", f"{target_size_gib}G", str(raw_path)]) != 0:
         return errno.EIO
 
-    # 3-9. Loop-mount, customise, tear down.
-    rc = _customize(raw_path, rootfs_dir, app_path,
-                    pi_password, wifi_country, app_version)
+    # 3-9. Bake every app into the one image.
+    rc = _with_image(
+        raw_path,
+        lambda mnt: _stage_and_chroot(mnt, rootfs_dir, apps, pi_password, wifi_country),
+        grow=True,
+    )
     if rc != 0:
         return rc
 
-    # 10. Compress + manifest.
-    log.info(f"Compressing {raw_path} -> {gz_path} (gzip -{gzip_level})")
-    if gz_path.exists():
-        gz_path.unlink()
-    if _run_shell(f"gzip -{gzip_level} -c {raw_path} > {gz_path}") != 0:
-        return errno.EIO
+    # Derive one image per app.
+    published = []
+    for app in apps:
+        rc = _derive(raw_path, app, version, gzip_level)
+        if rc != 0:
+            log.error(f"derive {app.name} failed")
+            return rc
+        published.append(app.gz_path)
 
-    sha256_path = gz_path.with_suffix(gz_path.suffix + ".sha256")
-    digest = _sha256(gz_path)
-    sha256_path.write_text(f"{digest}  {gz_path.name}\n")
-    log.info(f"sha256 -> {sha256_path}")
-
-    # Final summary, framed so it survives cijoe's verbose monitor
-    # output. The Makefile prints a friendlier version after cijoe
-    # returns, but operators who run cijoe directly want the artefact
-    # paths visible here too.
-    gz_size_mb = gz_path.stat().st_size / (1024 * 1024)
+    # Final summary, framed so it survives cijoe's verbose monitor output.
     log.info("")
     log.info("=" * 66)
-    log.info(f" Image ready to flash, readalongbox v{app_version}")
+    log.info(f" Images ready to flash, kiosk v{version}")
     log.info("=" * 66)
-    log.info(f"  raw:        {raw_path}")
-    log.info(f"  gz:         {gz_path}  ({gz_size_mb:.0f} MiB)")
-    log.info(f"  sha256:     {sha256_path}")
+    for gz_path in published:
+        gz_size_mb = gz_path.stat().st_size / (1024 * 1024)
+        log.info(f"  {gz_path}  ({gz_size_mb:.0f} MiB)")
     log.info("")
     log.info("Flash hints:")
-    log.info(f"  rpi-imager; point at {gz_path}")
-    log.info(f"  sudo dd if={raw_path} of=/dev/sdX bs=4M conv=fsync status=progress")
+    log.info("  rpi-imager; point at the .img.gz")
+    log.info("  gzip -dc <image>.img.gz | sudo dd of=/dev/sdX bs=4M conv=fsync status=progress")
     log.info("=" * 66)
     return 0
+
+
+def repo_version(apps: list[App]) -> str:
+    """The one version every app's ``__version__`` states; raises
+    ValueError when they differ or one has none, since both images are
+    released under one tag."""
+    versions = {a.name: _extract_app_version(a.script) for a in apps}
+    if "unknown" in versions.values() or len(set(versions.values())) != 1:
+        raise ValueError(f"the apps' __version__ differ or are missing: {versions}")
+    return next(iter(versions.values()))
+
+
+def kiosk_defaults(app: App) -> str:
+    """Contents of ``/etc/default/kiosk`` in the image derived for ``app``."""
+    return (f"KIOSK_APP={app.name}\n"
+            f"KIOSK_HEADLESS_OK={1 if app.headless_ok else 0}\n")
 
 
 # ---------------------------------------------------------------------
@@ -227,58 +293,39 @@ def _fetch_source(url: str, path: Path) -> int:
     return 0
 
 
-def _customize(
-    raw_path: Path,
-    rootfs_dir: Path,
-    app_path: Path,
-    pi_password: str,
-    wifi_country: str,
-    app_version: str,
-) -> int:
-    """Loop-mount, resize rootfs, run chroot customisation, tear down."""
+def _with_image(raw_path: Path, work, grow: bool = False) -> int:
+    """Attach ``raw_path``, optionally grow its root partition, mount root
+    and the boot partition at MOUNT_DIR, run ``work(MOUNT_DIR)`` and tear
+    everything down. A failed unmount fails the call, because the image
+    file may lack writes the mounted filesystem holds."""
     rc, loop = _losetup_attach(raw_path)
     if rc != 0:
         return rc
-
     try:
-        # Pi OS Lite ships a ~512 MiB FAT boot partition (p1) and a
-        # small ext4 rootfs (p2). Grow p2 to fill the truncate'd space,
-        # then resize the filesystem.
-        log.info(f"Growing rootfs partition on {loop}p2")
-        if (
-            _run_sudo(["parted", "--script", loop, "resizepart", "2", "100%"])
-            != 0
-        ):
-            return errno.EIO
-        # e2fsck rc=1 means "fs errors found and corrected", which is
-        # fine after a partition resize.
-        if _run_sudo(["e2fsck", "-fy", f"{loop}p2"]) not in (0, 1):
-            return errno.EIO
-        if _run_sudo(["resize2fs", f"{loop}p2"]) != 0:
-            return errno.EIO
-
-        mnt = Path("/tmp/readalongbox-rpi-mnt")
-        boot_mnt = mnt / "boot" / "firmware"
+        if grow:
+            rc = _grow_rootfs(loop)
+            if rc != 0:
+                return rc
+        mnt = MOUNT_DIR
+        mounted: list[Path] = []
         mnt.mkdir(exist_ok=True)
-        if _run_sudo(["mount", f"{loop}p2", str(mnt)]) != 0:
-            return errno.EIO
-        if _run_sudo(["mkdir", "-p", str(boot_mnt)]) != 0:
-            return errno.EIO
-        if _run_sudo(["mount", f"{loop}p1", str(boot_mnt)]) != 0:
-            return errno.EIO
-
         try:
-            rc = _stage_and_chroot(
-                mnt, rootfs_dir, app_path,
-                pi_password, wifi_country, app_version,
-            )
+            if _run_sudo(["mount", f"{loop}p2", str(mnt)]) != 0:
+                return errno.EIO
+            mounted.append(mnt)
+            boot_mnt = mnt / "boot" / "firmware"
+            if _run_sudo(["mkdir", "-p", str(boot_mnt)]) != 0:
+                return errno.EIO
+            if _run_sudo(["mount", f"{loop}p1", str(boot_mnt)]) != 0:
+                return errno.EIO
+            mounted.append(boot_mnt)
+            rc = work(mnt)
         finally:
-            still_mounted = [str(m) for m in (boot_mnt, mnt)
+            still_mounted = [str(m) for m in reversed(mounted)
                              if _run_sudo(["umount", str(m)]) != 0]
             with contextlib.suppress(OSError):
                 mnt.rmdir()
         if rc == 0 and still_mounted:
-            # The image file may lack writes the mounted filesystem holds.
             log.error(f"umount failed: {', '.join(still_mounted)}")
             return errno.EIO
         return rc
@@ -286,34 +333,101 @@ def _customize(
         _run_sudo(["losetup", "--detach", loop])
 
 
+def _grow_rootfs(loop: str) -> int:
+    """Pi OS Lite ships a ~512 MiB FAT boot partition (p1) and a small
+    ext4 rootfs (p2). Grow p2 to fill the truncated space, then resize
+    the filesystem."""
+    log.info(f"Growing rootfs partition on {loop}p2")
+    if _run_sudo(["parted", "--script", loop, "resizepart", "2", "100%"]) != 0:
+        return errno.EIO
+    # e2fsck rc=1 means "fs errors found and corrected", which is
+    # fine after a partition resize.
+    if _run_sudo(["e2fsck", "-fy", f"{loop}p2"]) not in (0, 1):
+        return errno.EIO
+    if _run_sudo(["resize2fs", f"{loop}p2"]) != 0:
+        return errno.EIO
+    return 0
+
+
+def _derive(base_raw: Path, app: App, version: str, gzip_level: int) -> int:
+    """Copy the baked image, configure it for ``app``, and publish it as
+    ``app.gz_path`` with a sha256 manifest."""
+    raw_path = app.gz_path.with_suffix("")
+    log.info(f"Deriving {app.name} from {base_raw} -> {raw_path}")
+    raw_path.parent.mkdir(parents=True, exist_ok=True)
+    if _run(["cp", "--sparse=always", str(base_raw), str(raw_path)]) != 0:
+        return errno.EIO
+    try:
+        rc = _with_image(raw_path, lambda mnt: _configure_app(mnt, app, version))
+        if rc != 0:
+            return rc
+        log.info(f"Compressing {raw_path} -> {app.gz_path} (gzip -{gzip_level})")
+        app.gz_path.unlink(missing_ok=True)
+        if _run_shell(f"gzip -{gzip_level} -c {raw_path} > {app.gz_path}") != 0:
+            return errno.EIO
+        sha256_path = app.gz_path.with_suffix(app.gz_path.suffix + ".sha256")
+        sha256_path.write_text(f"{_sha256(app.gz_path)}  {app.gz_path.name}\n")
+        log.info(f"sha256 -> {sha256_path}")
+        return 0
+    finally:
+        raw_path.unlink(missing_ok=True)
+
+
+def _configure_app(mnt: Path, app: App, version: str) -> int:
+    """Turn the mounted baked image into ``app``'s image."""
+    rc = _write_sudo(mnt / "etc/default/kiosk", kiosk_defaults(app))
+    if rc != 0:
+        return rc
+    if app.units and _run_sudo(["systemctl", f"--root={mnt}", "enable", *app.units]) != 0:
+        log.error(f"enabling {app.units} failed")
+        return errno.EIO
+    # The version marker on the boot partition is readable from any host
+    # (mount the SD on a laptop to see what is on it); /opt/<app>/VERSION
+    # is the same value inside the running system.
+    marker = f"{app.name} {version}\n"
+    rc = _write_sudo(mnt / "boot/firmware/KIOSK-VERSION.txt", marker)
+    if rc != 0:
+        return rc
+    return _write_sudo(mnt / "opt" / app.name / "VERSION", marker)
+
+
 def _stage_and_chroot(
     mnt: Path,
     rootfs_dir: Path,
-    app_path: Path,
+    apps: list[App],
     pi_password: str,
     wifi_country: str,
-    app_version: str,
 ) -> int:
-    """Drop overlay + app into the mounted rootfs and run chroot install."""
+    """Drop the overlays and apps into the mounted rootfs and run the
+    chroot install."""
 
-    # Bulk-copy the overlay tree. We preserve mode + timestamps but NOT
+    # Bulk-copy the overlay trees. We preserve mode + timestamps but NOT
     # ownership; the tree spans both ext4 root and the mounted FAT32
     # /boot/firmware partition, and cp -a fails with rc=1 when trying
     # to preserve owner/group on FAT (it doesn't store Unix ownership).
     # Files land root-owned via sudo, which is what we want anyway;
-    # /home/readalongbox is chowned to its user inside the chroot.
-    log.info(f"Copying overlay {rootfs_dir}/. into chroot")
-    if _run_sudo(["cp", "-r", "--preserve=mode,timestamps",
-                  f"{rootfs_dir}/.", str(mnt)]) != 0:
-        return errno.EIO
+    # /home/kiosk is chowned to its user inside the chroot.
+    for tree in [rootfs_dir, *(a.rootfs for a in apps if a.rootfs)]:
+        log.info(f"Copying overlay {tree}/. into chroot")
+        if _run_sudo(["cp", "-r", "--preserve=mode,timestamps",
+                      f"{tree}/.", str(mnt)]) != 0:
+            return errno.EIO
 
-    # The pygame app lives at the repo root, not in rootfs/.
-    if _run_sudo(["install", "-d", "-m", "0755",
-                  str(mnt / "opt/readalongbox")]) != 0:
-        return errno.EIO
-    if _run_sudo(["install", "-m", "0755", str(app_path),
-                  str(mnt / "opt/readalongbox/readalongbox.py")]) != 0:
-        return errno.EIO
+    for app in apps:
+        opt = mnt / "opt" / app.name
+        if _run_sudo(["install", "-d", "-m", "0755", str(opt)]) != 0:
+            return errno.EIO
+        if _run_sudo(["install", "-m", "0755", str(app.script),
+                      str(opt / f"{app.name}.py")]) != 0:
+            return errno.EIO
+        for src, dst in app.copy:
+            log.info(f"Copying {src}/. into {dst}")
+            target = mnt / dst.lstrip("/")
+            if _run_sudo(["install", "-d", "-m", "0755", str(target)]) != 0:
+                return errno.EIO
+            if _run_sudo(["cp", "-r", "--preserve=mode,timestamps",
+                          f"{src}/.", str(target)]) != 0:
+                return errno.EIO
 
     # /boot/firmware/config.txt: append HDMI and audio tweaks with
     # begin/end markers (idempotent). The stock vc4-kms-v3d line is
@@ -325,9 +439,9 @@ def _stage_and_chroot(
         return errno.EIO
     rc = _append_with_markers(
         target=boot_fw / "config.txt",
-        fragment_src=rootfs_dir / "boot" / "firmware" / "readalongbox.txt",
-        begin="# readalongbox begin",
-        end="# readalongbox end",
+        fragment_src=rootfs_dir / "boot" / "firmware" / "kiosk.txt",
+        begin="# kiosk begin",
+        end="# kiosk end",
     )
     if rc != 0:
         return rc
@@ -341,18 +455,6 @@ def _stage_and_chroot(
         log.error(f"config.txt: expected one vc4-kms-v3d overlay, found {kms.stdout.strip()}")
         return errno.EIO
 
-    # Version markers. READALONGBOX-VERSION.txt on the boot partition is
-    # readable from any host (mount the SD on a laptop and you can
-    # tell which version is on it without booting). /opt/readalongbox/VERSION
-    # is the same value reachable from inside the running system.
-    version_blob = f"readalongbox {app_version}\n"
-    rc = _write_sudo(boot_fw / "READALONGBOX-VERSION.txt", version_blob)
-    if rc != 0:
-        return rc
-    rc = _write_sudo(mnt / "opt/readalongbox/VERSION", version_blob)
-    if rc != 0:
-        return rc
-
     # /boot/firmware/cmdline.txt: append quiet/plymouth flags.
     rc = _edit_cmdline(boot_fw / "cmdline.txt")
     if rc != 0:
@@ -365,17 +467,18 @@ def _stage_and_chroot(
     if rc != 0:
         return rc
 
-    # /etc/default/readalongbox-wifi: country baked in for the
-    # wifi-unblock service to read at every boot.
-    rc = _write_sudo(mnt / "etc/default/readalongbox-wifi",
+    # /etc/default/kiosk-wifi: country baked in for the wifi-unblock
+    # service to read at every boot.
+    rc = _write_sudo(mnt / "etc/default/kiosk-wifi",
                      f"COUNTRY={wifi_country}\n", mode="0644")
     if rc != 0:
         return rc
 
     # Generate the pi password hash on the host and hand it to the
     # chroot via /tmp/pi-creds. We deliberately do NOT use
-    # /boot/firmware/userconf.txt, which userconfig.service reads.
-    log.info(f"preparing pi user (password: {pi_password})")
+    # /boot/firmware/userconf.txt, which userconfig.service reads. The
+    # password is not logged: CI logs are public.
+    log.info("preparing pi user")
     proc = subprocess.run(
         ["openssl", "passwd", "-6", pi_password],
         capture_output=True, text=True, check=False,
@@ -404,7 +507,7 @@ def _stage_and_chroot(
 
     # Save the image's resolv.conf, swap in the host's so apt can fetch.
     resolv = mnt / "etc/resolv.conf"
-    resolv_bak = mnt / "etc/resolv.conf.readalongbox-bak"
+    resolv_bak = mnt / "etc/resolv.conf.kiosk-bak"
     saved_resolv = False
     if resolv.exists() or resolv.is_symlink():
         if _run_sudo(["mv", str(resolv), str(resolv_bak)]) != 0:
@@ -413,32 +516,29 @@ def _stage_and_chroot(
     if _run_sudo(["cp", "/etc/resolv.conf", str(resolv)]) != 0:
         return errno.EIO
 
-    # Bind-mount /proc /sys /dev /dev/pts.
-    binds = ("/proc", "/sys", "/dev", "/dev/pts")
-    for src in binds:
-        dst = mnt / src.lstrip("/")
-        if _run_sudo(["mkdir", "-p", str(dst)]) != 0:
-            return errno.EIO
-        if _run_sudo(["mount", "--bind", src, str(dst)]) != 0:
-            return errno.EIO
-
+    # Bind-mount /proc /sys /dev /dev/pts; unmount the ones that were
+    # mounted, also when a later one fails.
+    bound: list[Path] = []
     try:
-        install_script = _render_install_script()
-        script_path = mnt / "tmp/readalongbox-setup.sh"
-        rc = _write_sudo(script_path, install_script, mode="0755")
+        for src in ("/proc", "/sys", "/dev", "/dev/pts"):
+            dst = mnt / src.lstrip("/")
+            if _run_sudo(["mkdir", "-p", str(dst)]) != 0:
+                return errno.EIO
+            if _run_sudo(["mount", "--bind", src, str(dst)]) != 0:
+                return errno.EIO
+            bound.append(dst)
+
+        script_path = mnt / "tmp/kiosk-setup.sh"
+        rc = _write_sudo(script_path, _render_install_script(apps), mode="0755")
         if rc != 0:
             return rc
-
-        log.info("Running chroot readalongbox install")
-        rc = _run_sudo(
-            ["chroot", str(mnt), "/bin/bash", "/tmp/readalongbox-setup.sh"]
-        )
+        log.info("Running chroot kiosk install")
+        rc = _run_sudo(["chroot", str(mnt), "/bin/bash", "/tmp/kiosk-setup.sh"])
         _run_sudo(["rm", "-f", str(script_path)])
         if rc != 0:
             return errno.EIO
     finally:
-        for src in reversed(binds):
-            dst = mnt / src.lstrip("/")
+        for dst in reversed(bound):
             _run_sudo(["umount", str(dst)])
 
     # Restore resolv.conf, remove qemu-static.
@@ -457,13 +557,21 @@ def _stage_and_chroot(
     return 0
 
 
-def _render_install_script() -> str:
+def _render_install_script(apps: list[App]) -> str:
     """Bash that runs *inside* the arm64 chroot."""
-    apt_list = " ".join(APT_PACKAGES)
+    packages = list(APT_PACKAGES)
+    for app in apps:
+        packages += [p for p in app.packages if p not in packages]
+    fstab = "\n".join(
+        f"mkdir -p {line.split()[1]}\n"
+        f"grep -qxF '{line}' /etc/fstab || echo '{line}' >> /etc/fstab"
+        for app in apps for line in app.fstab)
+    units = [u for app in apps for u in app.units]
+    disable = f"systemctl disable {' '.join(units)}" if units else ":"
     return textwrap.dedent(f"""
         #!/bin/bash
-        # readalongbox kiosk customisation, runs inside the arm64 chroot
-        # transparently via a static qemu-aarch64 + binfmt.
+        # kiosk customisation, runs inside the arm64 chroot transparently
+        # via a static qemu-aarch64 + binfmt.
         set -euo pipefail
         export DEBIAN_FRONTEND=noninteractive
         export LC_ALL=C
@@ -471,29 +579,27 @@ def _render_install_script() -> str:
         echo "[chroot] apt-get update"
         apt-get update
 
-        echo "[chroot] installing X11 + pygame + pcscd + network stack + plymouth"
-        apt-get install -y --no-install-recommends {apt_list}
+        echo "[chroot] installing X11, pygame, the apps' packages, network, plymouth"
+        apt-get install -y --no-install-recommends {" ".join(packages)}
 
         echo "[chroot] plymouth: spinner theme"
         plymouth-set-default-theme spinner 2>/dev/null || true
 
-        echo "[chroot] creating readalongbox kiosk user"
-        if ! id readalongbox >/dev/null 2>&1; then
-            useradd --create-home --shell /bin/bash readalongbox
+        echo "[chroot] creating the kiosk autologin user"
+        if ! id kiosk >/dev/null 2>&1; then
+            useradd --create-home --shell /bin/bash kiosk
         fi
-        for g in audio video render input tty plugdev dialout gpio; do
+        for g in {KIOSK_GROUPS}; do
             if getent group "$g" >/dev/null; then
-                usermod -aG "$g" readalongbox
+                usermod -aG "$g" kiosk
             fi
         done
-        id readalongbox   # fail-loud if useradd silently bailed
+        id kiosk   # fail-loud if useradd silently bailed
 
-        # The overlay tree's /home/readalongbox/.bash_profile was cp -a'd
-        # in as root. Fix ownership now that the user exists.
-        if [ -d /home/readalongbox ]; then
-            chown -R readalongbox:readalongbox /home/readalongbox
-        fi
-        test -f /home/readalongbox/.bash_profile
+        # The overlay tree's /home/kiosk/.bash_profile was copied in as
+        # root. Fix ownership now that the user exists.
+        chown -R kiosk:kiosk /home/kiosk
+        test -f /home/kiosk/.bash_profile
 
         echo "[chroot] creating pi user (ssh + sudo for debug)"
         if ! id pi >/dev/null 2>&1; then
@@ -524,30 +630,34 @@ def _render_install_script() -> str:
         needs_root_rights=yes
         CFG
 
-        echo "[chroot] fstab entry for the READALONG USB stick"
-        mkdir -p {USB_MOUNTPOINT}
-        grep -q '^LABEL=READALONG ' /etc/fstab || echo '{FSTAB_LINE}' >> /etc/fstab
+        echo "[chroot] the apps' fstab entries"
+        {{fstab}}
 
         echo "[chroot] mask userconfig.service (we created users ourselves)"
-        systemctl mask userconfig.service 2>/dev/null || true
+        systemctl mask userconfig.service
+        test "$(readlink /etc/systemd/system/userconfig.service)" = /dev/null
 
         echo "[chroot] disable cloud-init"
         mkdir -p /etc/cloud
         touch /etc/cloud/cloud-init.disabled
 
         echo "[chroot] enabling getty@tty1, getty@tty2 rescue, sshd, "\
-"NetworkManager, wifi-unblock, papirus, pcscd"
+"NetworkManager, wifi-unblock, papirus"
         systemctl enable getty@tty1.service
         systemctl enable getty@tty2.service
         systemctl enable ssh.service
-        systemctl enable NetworkManager.service 2>/dev/null || true
-        systemctl enable readalongbox-wifi-unblock.service
-        systemctl enable readalongbox-papirus.service
-        systemctl enable pcscd.socket
+        systemctl enable NetworkManager.service
+        systemctl enable kiosk-wifi-unblock.service
+        systemctl enable kiosk-papirus.service
+
+        # Packages may enable their units on install, as pcscd does with
+        # pcscd.socket; each derived image enables only its app's.
+        echo "[chroot] disabling the apps' units"
+        {disable}
 
         # Sanity check: autologin drop-in must exist with our user.
         test -f /etc/systemd/system/getty@tty1.service.d/autologin.conf
-        grep -q -- '--autologin readalongbox' \\
+        grep -q -- '--autologin kiosk' \\
              /etc/systemd/system/getty@tty1.service.d/autologin.conf
 
         systemctl daemon-reload 2>/dev/null || true
@@ -568,7 +678,7 @@ def _render_install_script() -> str:
                /var/cache/apt/archives/*.deb \\
                /usr/share/man/* /usr/share/doc/* /usr/share/info/*
         find /var/log -type f -exec truncate -s 0 {{}} +
-    """).lstrip()
+    """).lstrip().replace("{fstab}", fstab or ":")
 
 
 # ---------------------------------------------------------------------
@@ -604,9 +714,9 @@ def _remove_cloud_init_seeds(boot_fw: Path) -> int:
 
 def _edit_cmdline(cmdline_path: Path) -> int:
     """Append quiet/plymouth flags to /boot/firmware/cmdline.txt,
-    idempotent via the ``readalongbox-quiet`` sentinel."""
+    idempotent via the ``kiosk-quiet`` sentinel."""
     rc = subprocess.call(
-        ["sudo", "grep", "-q", "readalongbox-quiet", str(cmdline_path)],
+        ["sudo", "grep", "-q", "kiosk-quiet", str(cmdline_path)],
     )
     if rc == 0:
         return 0
@@ -680,10 +790,9 @@ _VERSION_RE = re.compile(r'^__version__\s*=\s*"([^"]+)"', re.MULTILINE)
 
 
 def _extract_app_version(app_path: Path) -> str:
-    """Return the ``__version__`` string from readalongbox.py without
-    importing it (the script runs on the build host, which has no
-    pygame). Falls back to ``"unknown"`` so a bad bump doesn't break
-    the build; the value is informational only."""
+    """Return the ``__version__`` string from an app without importing
+    it (the script runs on the build host, which has no pygame), or
+    ``"unknown"``."""
     try:
         m = _VERSION_RE.search(app_path.read_text(encoding="utf-8"))
     except OSError:

@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-# Tool configuration only. Readalongbox is a single script and is not
+# Tool configuration only. Each app is a single script and is not
 # packaged.
 
 [tool.ruff]
@@ -13,4 +13,4 @@ select = ["F", "E", "W", "B"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["."]
+pythonpath = ["apps/smashbox", "apps/readalongbox"]

@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: Simon A. F. Lund <os@safl.dk>
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+[Unit]
+Description=Set wifi regulatory country and unblock rfkill
+After=systemd-modules-load.service
+Before=NetworkManager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/kiosk-wifi-unblock
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

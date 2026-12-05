@@ -4,16 +4,16 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 doc: |
-  Build the readalongbox kiosk image (Raspberry Pi 4 / arm64)
-  ==========================================================
+  Build the kiosk images (Raspberry Pi 4 / arm64)
+  ==============================================
 
-  Customise Raspberry Pi OS Lite arm64 into a flashable readalongbox
-  kiosk SD-card image. Single-step pipeline (no wheel staging; the
-  app is a single .py copied directly into /opt/readalongbox/).
+  Customise Raspberry Pi OS Lite arm64 once into a base image that holds
+  every app under apps/, then derive one flashable image per app by
+  writing /etc/default/kiosk and enabling the app's units in a copy.
 
-  Output (on success):
-   - ``~/system_imaging/disk/readalongbox-rpi-arm64.img.gz``
-   - ``~/system_imaging/disk/readalongbox-rpi-arm64.img.gz.sha256``
+  Output (on success), for each app in configs/rpi.toml:
+   - ``~/system_imaging/disk/<app>-rpi-arm64.img.gz``
+   - ``~/system_imaging/disk/<app>-rpi-arm64.img.gz.sha256``
 
 steps:
 - name: rpi_image_customize

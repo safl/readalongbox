@@ -11,6 +11,7 @@ app; these tests cover the module-level functions it is built on.
 import os
 import queue
 import time
+import tomllib
 from pathlib import Path
 
 import pygame
@@ -118,8 +119,9 @@ def test_books_roots(monkeypatch):
 
 
 def test_usb_books_dir_matches_fstab_mountpoint():
-    script = (ROOT / "scripts/rpi_image_customize.py").read_text(encoding="utf-8")
-    assert f'USB_MOUNTPOINT = "{readalongbox.USB_BOOKS_DIR.parent}"' in script
+    config = tomllib.loads((ROOT / "configs/rpi.toml").read_text(encoding="utf-8"))
+    fstab = config["kiosk"]["apps"]["readalongbox"]["fstab"]
+    assert [line.split()[1] for line in fstab] == [str(readalongbox.USB_BOOKS_DIR.parent)]
 
 
 @pytest.mark.parametrize("t, page", [
@@ -311,7 +313,8 @@ def test_sigterm_stops_the_app(tmp_path):
     import sys
     env = dict(os.environ, READALONGBOX_HEADLESS="1", READALONGBOX_BOOKS_DIR=str(tmp_path),
                SDL_AUDIODRIVER="dummy")
-    proc = subprocess.Popen([sys.executable, str(ROOT / "readalongbox.py")], env=env,
+    app = ROOT / "apps/readalongbox/readalongbox.py"
+    proc = subprocess.Popen([sys.executable, str(app)], env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     try:
         deadline = time.monotonic() + 10

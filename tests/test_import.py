@@ -2,8 +2,9 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Chime detection and book writing in tools/readalongbox_import.py, on the
-synthetic recordings from tools/make_demo_book.py."""
+"""Chime detection and book writing in readalongbox's
+tools/readalongbox_import.py, on the synthetic recordings from
+tools/make_demo_book.py."""
 
 import importlib.util
 import shutil
@@ -16,7 +17,7 @@ import pytest
 
 import readalongbox
 
-TOOLS = Path(__file__).resolve().parent.parent / "tools"
+TOOLS = Path(__file__).resolve().parent.parent / "apps" / "readalongbox" / "tools"
 
 
 def _load(name):

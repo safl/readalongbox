@@ -27,7 +27,7 @@ from __future__ import annotations
 # release workflow also sed-overrides this line with the pushed tag
 # at build time, so tagged images always report the tag — but for
 # `pip install`-ish use the literal here is the source of truth.
-__version__ = "0.2.4"
+__version__ = "0.3.0"
 
 import sys
 
@@ -1719,7 +1719,7 @@ def framebuffer_bytes(surf, stride: int) -> bytes:
 class PapirusPanel:
     """The PaPiRus HAT's buttons and e-ink panel. Presses arrive on
     gpiozero's threads and are queued for the main loop. The panel is the
-    framebuffer of the kernel's repaper driver, which smashbox-papirus.service
+    framebuffer of the kernel's repaper driver, which kiosk-papirus.service
     loads at boot; one that appears after start is found within
     RETRY_SECONDS."""
 

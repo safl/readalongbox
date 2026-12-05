@@ -4,13 +4,14 @@
 
 name: image
 
-# Build the Raspberry Pi kiosk image so it can be flashed and tested.
-# Pushes build it when they touch something that ends up in the image;
-# docs and tests alone do not. It can also be run by hand
-# (gh workflow run image.yml --ref <branch>). The .img.gz and .sha256
-# are kept as a workflow artifact for 7 days.
+# Build the Raspberry Pi kiosk images, one per app under apps/, so they
+# can be flashed and tested. Pushes build them when they touch something
+# that ends up in the images; tests alone do not. It can also be run by
+# hand (gh workflow run image.yml --ref <branch>). The .img.gz and
+# .sha256 files are kept as the kiosk-rpi-arm64 workflow artifact for 7
+# days.
 #
-# Pushing a v* tag builds the image and publishes it as a GitHub
+# Pushing a v* tag builds the images and publishes them as one GitHub
 # Release. GitHub does not apply path filters to tag pushes, so a tag
 # always builds.
 
@@ -19,7 +20,7 @@ on:
     branches: ['**']
     tags: ['v*']
     paths:
-      - readalongbox.py
+      - apps/**
       - rootfs/**
       - scripts/**
       - tasks/**
@@ -82,8 +83,10 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         run: |
           TAG="${GITHUB_REF_NAME#v}"
-          sed -i "s/^__version__ = .*/__version__ = \"${TAG}\"/" readalongbox.py
-          grep '^__version__' readalongbox.py
+          for app in apps/smashbox/smashbox.py apps/readalongbox/readalongbox.py; do
+            sed -i "s/^__version__ = .*/__version__ = \"${TAG}\"/" "$app"
+            grep '^__version__' "$app"
+          done
 
       - name: Build image
         run: make image
@@ -92,25 +95,23 @@ jobs:
         id: locate
         run: |
           IMG_DIR="$HOME/system_imaging/disk"
-          IMG_GZ="$IMG_DIR/readalongbox-rpi-arm64.img.gz"
-          IMG_SHA="$IMG_DIR/readalongbox-rpi-arm64.img.gz.sha256"
-          # Fail loudly if the build silently skipped the output,
+          # Fail loudly if the build silently skipped an output,
           # rather than uploading an empty artifact.
-          test -f "$IMG_GZ"  || { echo "Missing $IMG_GZ"; exit 1; }
-          test -f "$IMG_SHA" || { echo "Missing $IMG_SHA"; exit 1; }
-          ls -lh "$IMG_GZ" "$IMG_SHA"
-          {
-            echo "img_gz=$IMG_GZ"
-            echo "img_sha=$IMG_SHA"
-          } >> "$GITHUB_OUTPUT"
+          for app in smashbox readalongbox; do
+            for f in "$IMG_DIR/$app-rpi-arm64.img.gz" "$IMG_DIR/$app-rpi-arm64.img.gz.sha256"; do
+              test -f "$f" || { echo "Missing $f"; exit 1; }
+              ls -lh "$f"
+            done
+          done
+          echo "img_dir=$IMG_DIR" >> "$GITHUB_OUTPUT"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: readalongbox-rpi-arm64
+          name: kiosk-rpi-arm64
           path: |
-            ${{ steps.locate.outputs.img_gz }}
-            ${{ steps.locate.outputs.img_sha }}
+            ${{ steps.locate.outputs.img_dir }}/*-rpi-arm64.img.gz
+            ${{ steps.locate.outputs.img_dir }}/*-rpi-arm64.img.gz.sha256
           retention-days: 7
           if-no-files-found: error
 
@@ -125,13 +126,15 @@ jobs:
       - name: Download image
         uses: actions/download-artifact@v4
         with:
-          name: readalongbox-rpi-arm64
+          name: kiosk-rpi-arm64
           path: image
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           files: |
+            image/smashbox-rpi-arm64.img.gz
+            image/smashbox-rpi-arm64.img.gz.sha256
             image/readalongbox-rpi-arm64.img.gz
             image/readalongbox-rpi-arm64.img.gz.sha256
           generate_release_notes: true
