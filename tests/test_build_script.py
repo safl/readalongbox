@@ -9,9 +9,13 @@ here, so a stub stands in for it.
 """
 
 import importlib.util
+import os
+import pty
+import select
 import struct
 import subprocess
 import sys
+import time
 import types
 from pathlib import Path
 
@@ -252,6 +256,53 @@ def test_kiosk_profile_ends_the_login_shell(tmp_path):
                           capture_output=True, text=True, timeout=30)
     assert "readalongbox exited" in proc.stdout
     assert "RETURNED" not in proc.stdout
+
+
+
+def test_ctrl_c_on_the_exit_screen_leaves_no_prompt(tmp_path):
+    # In an interactive bash, Ctrl+C during the profile's sleep abandons
+    # the profile, the exit at its end included.
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name, body in (("tty", "echo /dev/tty1"), ("startx", "exit 3"),
+                       ("sleep", "exec /bin/sleep 2"), ("clear", "exit 0")):
+        (bindir / name).write_text(f"#!/bin/sh\n{body}\n")
+        (bindir / name).chmod(0o755)
+    profile = ROOTFS / "home/readalongbox/.bash_profile"
+    env = {"PATH": f"{bindir}:/usr/bin:/bin", "HOME": str(tmp_path), "TERM": "dumb"}
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execve("/usr/bin/env", ["env", "bash", "--noprofile", "--rcfile",
+                                   str(profile), "-i"], env)
+    out = b""
+
+    def read_until(marker, seconds):
+        nonlocal out
+        end = time.monotonic() + seconds
+        while marker not in out and time.monotonic() < end:
+            if select.select([fd], [], [], 0.1)[0]:
+                try:
+                    chunk = os.read(fd, 4096)
+                except OSError:  # the shell exited
+                    return
+                if not chunk:
+                    return
+                out += chunk
+
+    try:
+        read_until(b"Sleeping ", 10)
+        assert b"Sleeping " in out
+        try:
+            os.write(fd, b"\x03")
+            time.sleep(0.3)
+            os.write(fd, b"echo STILL-$((1+1))-SHELL\n")
+        except OSError:
+            pass
+        read_until(b"STILL-2-SHELL", 5)
+    finally:
+        os.close(fd)
+        os.waitpid(pid, 0)
+    assert b"STILL-2-SHELL" not in out
 
 
 def _customize_with(script, monkeypatch, tmp_path, failing):

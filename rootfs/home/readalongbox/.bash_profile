@@ -17,6 +17,10 @@ hdmi_connected() {
 }
 
 if [ -z "${DISPLAY:-}" ] && [ "$(tty)" = "/dev/tty1" ]; then
+    # Ctrl+C would abandon this profile, the exit below included, and
+    # leave a prompt. The player inherits the ignored SIGINT, so Ctrl+C
+    # on a keyboard does not end it either.
+    trap '' INT
     # Run the app without exec, so when it exits we can show the tail of
     # the log on screen before getty respawns us. Otherwise the loop is
     # invisible and looks like a boot failure.
