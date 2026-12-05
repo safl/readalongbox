@@ -65,10 +65,36 @@ tags = ["04:a1:b2:c3", "DEADBEEF"]
     ('audio = "audio.ogg"\ntags = ["xyz"]\n', ("audio.ogg",), "not a hex UID"),
     ('audio = "audio.ogg"\ntags = ["ABC"]\n', ("audio.ogg",), "not a hex UID"),
     ('audio = \n', ("audio.ogg",), "book.toml"),
+    ('audio = "audio.ogg"\nturns = [5, inf]\n', ("audio.ogg",), "finite"),
+    ('audio = "audio.ogg"\nturns = [5, nan, 9]\n', ("audio.ogg",), "finite"),
+    ('audio = "audio.ogg"\npages = [{x = 1}]\n', ("audio.ogg",), "pages must be a file name"),
 ])
 def test_load_book_rejects(tmp_path, toml, files, message):
     with pytest.raises(BookError, match=message):
         readalongbox.load_book(write_book(tmp_path / "b", toml, files))
+
+
+def test_load_book_rejects_text_that_is_not_utf8(tmp_path):
+    d = write_book(tmp_path / "b", "")
+    (d / "book.toml").write_bytes('title = "Bj\xf8rn"\naudio = "audio.ogg"\n'.encode("latin-1"))
+    with pytest.raises(BookError, match="UTF-8"):
+        readalongbox.load_book(d)
+    assert readalongbox.load_library([tmp_path]) == ([], [
+        "b: book.toml is not UTF-8 text"])
+
+
+def test_library_reports_a_book_on_a_failing_stick(tmp_path, monkeypatch):
+    write_book(tmp_path / "a", 'audio = "audio.ogg"\n')
+    is_file = Path.is_file
+
+    def failing(self):
+        if self.name == "audio.ogg":
+            raise OSError(5, "Input/output error")
+        return is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", failing)
+    books, errors = readalongbox.load_library([tmp_path])
+    assert books == [] and errors == ["a: Input/output error"]
 
 
 def test_library_sorts_and_reports(tmp_path):
@@ -143,6 +169,11 @@ def test_tag_action():
     assert readalongbox.tag_action(None, a, False) == "unknown"
 
 
+def test_tag_action_after_a_rescan():
+    # A rescan replaces every Book object, the playing one included.
+    assert readalongbox.tag_action(_book("a"), _book("a"), False) == "toggle"
+
+
 def test_tone():
     pcm = readalongbox.tone((440.0, 660.0), 0.1, 8000)
     assert len(pcm) == 2 * 800 * 2 * 2  # two tones, 800 frames, stereo, 16 bit
@@ -179,6 +210,71 @@ def test_headless_tags_open_pause_and_switch(headless_app):
     assert app.book.title == "b" and not app.playback.paused
     app.handle_tag("FF")
     assert app.book.title == "b"
+
+
+def test_headless_tag_pauses_after_an_unknown_tag(headless_app):
+    app = headless_app
+    app.handle_tag("0A")
+    app.handle_tag("FF")  # unknown: rescans the library
+    app.handle_tag("0A")
+    assert app.playback.paused
+
+
+def test_rescan_prints_each_error_once(headless_app, tmp_path, capsys):
+    write_book(tmp_path / "broken", 'audio = "missing.ogg"\n', files=())
+    capsys.readouterr()
+    headless_app.rescan()
+    headless_app.rescan()
+    assert capsys.readouterr().out.count("[books] broken:") == 1
+    write_book(tmp_path / "worse", "audio = 1\n", files=())
+    headless_app.rescan()
+    out = capsys.readouterr().out
+    assert out.count("[books] broken:") == 0 and out.count("[books] worse:") == 1
+
+
+def test_touch_on_the_right_edge(headless_app):
+    app = headless_app
+    app.size = (1920, 1080)
+    app.handle_event(pygame.event.Event(pygame.FINGERDOWN, x=1.0, y=0.5))
+    assert app.shelf_idx == 1
+    app.handle_event(pygame.event.Event(pygame.MOUSEBUTTONDOWN, pos=(2500, 500), button=1))
+    assert app.shelf_idx == 0
+
+
+def _open_files():
+    return {os.readlink(f"/proc/self/fd/{fd}") for fd in os.listdir("/proc/self/fd")
+            if os.path.exists(f"/proc/self/fd/{fd}")}
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
+def test_stop_closes_the_recording(tmp_path):
+    import wave
+    audio = tmp_path / "audio.wav"
+    with wave.open(str(audio), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(44100)
+        w.writeframes(bytes(2 * 44100))
+    pygame.mixer.init()
+    try:
+        playback = readalongbox.Playback(True)
+        playback.start(Book(tmp_path, "t", audio, (), None, (), ()))
+        assert playback.end_after is None and str(audio) in _open_files()
+        # An open file keeps the stick's mount busy when the stick is pulled.
+        playback.stop()
+        assert str(audio) not in _open_files()
+    finally:
+        pygame.mixer.quit()
+
+
+class _Reader:
+    def createConnection(self):  # noqa: N802, pyscard's name
+        raise RuntimeError("reader went away")
+
+
+def test_tag_reader_survives_a_reader_that_fails(monkeypatch):
+    monkeypatch.setattr(readalongbox, "pcsc_readers", lambda: [_Reader()])
+    assert readalongbox.TagReader()._poll() is None
 
 
 def test_headless_pages_follow_the_clock(headless_app):
@@ -408,6 +504,60 @@ def test_deck_panel_reconnects(deck_panel, monkeypatch):
     assert deck_panel.status == "Stream Deck Mini"
 
 
+def _bomb_png(path):
+    """A PNG whose header claims 60000 x 60000 pixels. Pillow raises
+    DecompressionBombError for it, which is not an OSError."""
+    import struct
+    import zlib
+
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data)))
+
+    path.write_bytes(b"\x89PNG\r\n\x1a\n"
+                     + chunk(b"IHDR", struct.pack(">IIBBBBB", 60000, 60000, 8, 2, 0, 0, 0))
+                     + chunk(b"IDAT", zlib.compress(bytes(100))) + chunk(b"IEND", b""))
+    return path
+
+
+def test_deck_panel_keeps_the_deck_when_a_cover_does_not_decode(deck_panel, tmp_path):
+    book = Book(tmp_path, "c", tmp_path / "audio.ogg", (), _bomb_png(tmp_path / "c.png"), (), ())
+    deck_panel.show(PLAYING, book, 0)
+    assert deck_panel.deck is not None
+    assert sorted(deck_panel.writes) == list(readalongbox.DECK_KEYS)
+
+
+class _Deck:
+    closed = False
+
+    def is_visual(self):
+        return True
+
+    def key_count(self):
+        return 6
+
+    def deck_type(self):
+        return "Stream Deck Mini"
+
+    def open(self):
+        pass
+
+    def reset(self):
+        raise RuntimeError("write failed")
+
+    def close(self):
+        self.closed = True
+
+
+def test_deck_panel_closes_a_deck_it_cannot_set_up(monkeypatch):
+    deck = _Deck()
+    manager = type("Manager", (), {"enumerate": lambda self: [deck]})
+    monkeypatch.setattr(readalongbox, "DeviceManager", lambda transport: manager())
+    panel = readalongbox.StreamDeckPanel(queue.Queue())
+    assert panel.deck is None and panel.status.startswith("cannot open")
+    assert deck.closed
+
+
 def test_deck_layout_covers_every_control():
     controls = [n for n in readalongbox.DECK_KEYS.values() if n in readalongbox.BUTTONS]
     assert sorted(controls) == sorted(readalongbox.BUTTONS)
@@ -456,6 +606,12 @@ def test_papirus_frame(tmp_path):
     assert shelf.size == size and shelf.mode == "1"
     pressed = readalongbox.papirus_frame(PLAYING, _book_with_cover(tmp_path), 1, "next", size)
     assert _icon_cell(pressed, "next") < 128 < _icon_cell(pressed, "prev")
+
+
+def test_papirus_frame_with_a_cover_that_does_not_decode(tmp_path):
+    pytest.importorskip("PIL")
+    book = Book(tmp_path, "c", tmp_path / "audio.ogg", (), _bomb_png(tmp_path / "c.png"), (), ())
+    assert readalongbox.papirus_frame(PLAYING, book, 0, None, (264, 176)).size == (264, 176)
 
 
 @pytest.fixture

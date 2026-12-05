@@ -145,8 +145,7 @@ def normalize_tag(text: str) -> str:
     return uid
 
 
-def _book_file(directory: Path, data: dict, key: str, exts: tuple[str, ...]) -> Path:
-    name = data[key] if isinstance(data, dict) else data
+def _book_file(directory: Path, name, key: str, exts: tuple[str, ...]) -> Path:
     if not isinstance(name, str) or not name:
         raise BookError(f"{key} must be a file name")
     path = directory / name
@@ -168,25 +167,29 @@ def load_book(directory: Path) -> Book:
         raise BookError(f"cannot read {BOOK_FILE}: {e.strerror}") from e
     except tomllib.TOMLDecodeError as e:
         raise BookError(f"{BOOK_FILE}: {e}") from e
+    except UnicodeDecodeError as e:
+        raise BookError(f"{BOOK_FILE} is not UTF-8 text") from e
 
     title = data.get("title", directory.name)
     if not isinstance(title, str) or not title.strip():
         raise BookError("title must be a non-empty string")
     if "audio" not in data:
         raise BookError("audio is missing")
-    audio = _book_file(directory, data, "audio", AUDIO_EXTS)
+    audio = _book_file(directory, data["audio"], "audio", AUDIO_EXTS)
 
     turns = data.get("turns", [])
     if not isinstance(turns, list) or not all(
             isinstance(t, (int, float)) and not isinstance(t, bool) for t in turns):
         raise BookError("turns must be a list of seconds")
     turns = tuple(float(t) for t in turns)
+    if not all(math.isfinite(t) for t in turns):
+        raise BookError("turns must be finite")
     if any(t <= 0 for t in turns) or any(b <= a for a, b in zip(turns, turns[1:], strict=False)):
         raise BookError("turns must be positive and increasing")
 
     cover = None
     if "cover" in data:
-        cover = _book_file(directory, data, "cover", IMAGE_EXTS)
+        cover = _book_file(directory, data["cover"], "cover", IMAGE_EXTS)
 
     pages = data.get("pages", [])
     if not isinstance(pages, list):
@@ -233,6 +236,8 @@ def load_library(roots: list[Path]) -> tuple[list[Book], list[str]]:
                 books.append(load_book(d))
             except BookError as e:
                 errors.append(f"{d.name}: {e}")
+            except OSError as e:  # the stick was pulled, or is failing
+                errors.append(f"{d.name}: {e.strerror or e}")
     books.sort(key=lambda b: (b.title.casefold(), str(b.path)))
     owner: dict[str, Book] = {}
     for b in books:
@@ -354,8 +359,8 @@ class TagReader(threading.Thread):
             return None
         reader = found[0]
         self.status = f"reader {reader}"
-        conn = reader.createConnection()
         try:
+            conn = reader.createConnection()
             conn.connect()
         except Exception:  # NoCardException and friends: no tag present
             return None
@@ -375,7 +380,7 @@ def tag_action(book: Book | None, playing: Book | None, finished: bool) -> str:
     it is the book playing, or "unknown" when no book has the tag."""
     if book is None:
         return "unknown"
-    if book is playing and not finished:
+    if playing is not None and book.path == playing.path and not finished:
         return "toggle"
     return "open"
 
@@ -551,6 +556,10 @@ class StreamDeckPanel:
             deck.set_key_callback(self._on_key)
         except Exception as e:
             self.status = f"cannot open ({type(e).__name__}: {e})"
+            try:
+                deck.close()
+            except Exception:
+                pass
             return
         self.deck = deck
         self._shown = {}
@@ -597,7 +606,7 @@ class StreamDeckPanel:
             if rest[0] is not None:
                 try:
                     return PILHelper.create_scaled_image(self.deck, Image.open(rest[0]))
-                except OSError as e:
+                except Exception as e:  # Pillow raises more than OSError
                     print(f"[deck] {rest[0]}: {e}", flush=True)
             return PILHelper.create_image(self.deck)
         if name == "page":
@@ -691,7 +700,7 @@ def papirus_frame(states: dict[str, str], book: Book | None, page: int,
             cover = Image.open(book.cover).convert("L")
             cover = cover.resize(fit(*cover.size, *box))
             img.paste(cover, (4 + (box[0] - cover.width) // 2, top + 4))
-        except OSError as e:
+        except Exception as e:  # Pillow raises more than OSError
             print(f"[papirus] {book.cover}: {e}", flush=True)
     right = (box[0] + 8 + w) / 2
     title_font = _deck_font(14)
@@ -882,6 +891,8 @@ class Playback:
         self.paused = False
         if self.audio_ok:
             pygame.mixer.music.stop()
+            # The open recording would keep the stick's mount busy.
+            pygame.mixer.music.unload()
 
 
 # ---------------------------------------------------------------------------
@@ -954,6 +965,7 @@ class Readalongbox:
         self.errors: list[str] = []
         self.shelf_idx = 0
         self._rescanned_at = 0.0
+        self._reported_errors: set[str] = set()
         self.rescan()
 
         self.state = "shelf"
@@ -1041,7 +1053,9 @@ class Readalongbox:
         paths = [b.path for b in self.books]
         self.shelf_idx = paths.index(selected) if selected in paths else 0
         for e in self.errors:
-            print(f"[books] {e}", flush=True)
+            if e not in self._reported_errors:
+                print(f"[books] {e}", flush=True)
+        self._reported_errors = set(self.errors)
 
     # ------------------------------------------------------------ textures
 
@@ -1226,7 +1240,7 @@ class Readalongbox:
             if x < self.CORNER_SIZE and y < self.CORNER_SIZE:
                 self.corner_held_since = now
                 return
-            third = int(3 * x / self.size[0])
+            third = max(0, min(2, int(3 * x / self.size[0])))
             if self.state == "shelf":
                 self._shelf_key((pygame.K_LEFT, pygame.K_RETURN, pygame.K_RIGHT)[third])
             else:
