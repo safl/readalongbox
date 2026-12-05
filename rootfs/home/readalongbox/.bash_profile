@@ -47,4 +47,6 @@ if [ -z "${DISPLAY:-}" ] && [ "$(tty)" = "/dev/tty1" ]; then
     echo
     echo "==== Sleeping ${pause}s before getty respawns (Ctrl+Alt+F2 for rescue tty). ===="
     sleep "$pause"
+    # Without this, bash goes on to a prompt and getty never respawns.
+    exit "$rc"
 fi

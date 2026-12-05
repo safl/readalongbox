@@ -153,7 +153,7 @@ def main(args, cijoe):
     if not source_path.exists():
         source_path.parent.mkdir(parents=True, exist_ok=True)
         log.info(f"Downloading {source_url} -> {source_path}")
-        err, _ = download(source_url, source_path)
+        err = _fetch_source(source_url, source_path)
         if err:
             log.error(f"Download failed: {source_url}")
             return err
@@ -212,6 +212,21 @@ def main(args, cijoe):
 
 
 # ---------------------------------------------------------------------
+def _fetch_source(url: str, path: Path) -> int:
+    """Download ``url`` to ``path``. The download goes to a ``.part`` file
+    that is renamed when complete, because main() takes an existing
+    ``path`` as the cached image."""
+    part = path.with_name(path.name + ".part")
+    try:
+        err, _ = download(url, part)
+        if err:
+            return err
+        part.replace(path)
+    finally:
+        part.unlink(missing_ok=True)
+    return 0
+
+
 def _customize(
     raw_path: Path,
     rootfs_dir: Path,
@@ -258,10 +273,14 @@ def _customize(
                 pi_password, wifi_country, app_version,
             )
         finally:
-            _run_sudo(["umount", str(boot_mnt)])
-            _run_sudo(["umount", str(mnt)])
+            still_mounted = [str(m) for m in (boot_mnt, mnt)
+                             if _run_sudo(["umount", str(m)]) != 0]
             with contextlib.suppress(OSError):
                 mnt.rmdir()
+        if rc == 0 and still_mounted:
+            # The image file may lack writes the mounted filesystem holds.
+            log.error(f"umount failed: {', '.join(still_mounted)}")
+            return errno.EIO
         return rc
     finally:
         _run_sudo(["losetup", "--detach", loop])

@@ -233,3 +233,61 @@ def test_papirus_loader_matches_the_app(script):
     loader = (ROOTFS / "usr/local/sbin/readalongbox-papirus").read_text(encoding="utf-8")
     assert f"FB_NAME={readalongbox.PAPIRUS_FB_NAME}" in loader
     assert f"'^{readalongbox.PAPIRUS_PRODUCT}'" in loader
+
+
+def test_kiosk_profile_ends_the_login_shell(tmp_path):
+    # getty restarts the player only when the login shell exits; a profile
+    # that returns leaves a shell prompt on tty1.
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for name, body in (("tty", "echo /dev/tty1"), ("startx", "exit 3"),
+                       ("sleep", "exit 0"), ("clear", "exit 0")):
+        (bindir / name).write_text(f"#!/bin/sh\n{body}\n")
+        (bindir / name).chmod(0o755)
+    profile = ROOTFS / "home/readalongbox/.bash_profile"
+    env = {"PATH": f"{bindir}:/usr/bin:/bin", "HOME": str(tmp_path)}
+    proc = subprocess.run(["bash", "-c", f'. "{profile}"; echo RETURNED'], env=env,
+                          capture_output=True, text=True, timeout=30)
+    assert "readalongbox exited" in proc.stdout
+    assert "RETURNED" not in proc.stdout
+
+
+def _customize_with(script, monkeypatch, tmp_path, failing):
+    """Run _customize with every command stubbed; those whose first words
+    are in ``failing`` return 1."""
+    def run_sudo(cmd):
+        return 1 if " ".join(cmd[:2]) in failing or cmd[0] in failing else 0
+
+    monkeypatch.setattr(script, "_run_sudo", run_sudo)
+    monkeypatch.setattr(script, "_losetup_attach", lambda raw: (0, "/dev/loop99"))
+    monkeypatch.setattr(script, "_stage_and_chroot", lambda *args: 0)
+    return script._customize(tmp_path / "raw.img", tmp_path, tmp_path / "app.py", "pw", "DK", "0")
+
+
+def test_customize_fails_when_the_image_stays_mounted(script, monkeypatch, tmp_path):
+    assert _customize_with(script, monkeypatch, tmp_path, ()) == 0
+    assert _customize_with(script, monkeypatch, tmp_path, ("umount",)) != 0
+
+
+class _Interrupted(Exception):
+    pass
+
+
+def test_interrupted_download_is_not_cached(script, monkeypatch, tmp_path):
+    def download(url, path):
+        Path(path).write_bytes(b"half")
+        raise _Interrupted
+
+    monkeypatch.setattr(script, "download", download)
+    source = tmp_path / "base.img.xz"
+    with pytest.raises(_Interrupted):
+        script._fetch_source("https://example.invalid/base.img.xz", source)
+    assert not source.exists()
+
+    def complete(url, path):
+        Path(path).write_bytes(b"whole")
+        return 0, path
+
+    monkeypatch.setattr(script, "download", complete)
+    assert script._fetch_source("https://example.invalid/base.img.xz", source) == 0
+    assert source.read_bytes() == b"whole"
