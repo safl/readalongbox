@@ -1845,6 +1845,200 @@ def count_row_layout(end: int, w: int, h: int) -> list[tuple[int, int, int]]:
 
 
 # ---------------------------------------------------------------------------
+# Shell game: a pretend terminal
+# ---------------------------------------------------------------------------
+
+# The pretend terminal's colours, a dark blue-grey scheme.
+SH_BG = (46, 52, 64)
+SH_PANEL = (59, 66, 82)
+SH_DIM = (76, 86, 106)
+SH_FG = (216, 222, 233)
+SH_FROST = (136, 192, 208)
+SH_GREEN = (163, 190, 140)
+SH_YELLOW = (235, 203, 139)
+SH_RAINBOW = ((191, 97, 106), (208, 135, 112), (235, 203, 139),
+              (163, 190, 140), (136, 192, 208), (180, 142, 173))
+
+# Letter → (clip, Danish word): the picture a typed letter shows in the
+# shell's picture pane and in the output of a line it is in.
+SHELL_WORDS = {
+    "b": (CLIP_BALLOON, "ballon"),
+    "f": (CLIP_FROG, "frø"),
+    "g": (CLIP_PIG, "gris"),
+    "h": (CLIP_DOG, "hund"),
+    "k": (CLIP_CAT, "kat"),
+    "l": (CLIP_LIGHTNING, "lyn"),
+    "m": (CLIP_MUSIC, "musik"),
+    "s": (CLIP_SUN, "sol"),
+    "t": (CLIP_DRUMS, "tromme"),
+    "u": (CLIP_OWL, "ugle"),
+    "v": (CLIP_VIOLIN, "violin"),
+    "x": (CLIP_XYLOPHONE, "xylofon"),
+}
+
+# A span of a shell line: (kind, value, fg, bg). "text" draws the string
+# value, "arrow" a powerline separator pointing right in fg on bg, "clip"
+# the clip-art number value. bg None leaves the background showing.
+SHELL_PROMPT = (
+    ("text", " smashbox ", SH_BG, SH_FROST),
+    ("arrow", None, SH_FROST, SH_PANEL),
+    ("text", " ~ ", SH_FG, SH_PANEL),
+    ("arrow", None, SH_PANEL, None),
+    ("text", " ", SH_FG, None),
+)
+
+
+def span_cells(span: tuple) -> int:
+    """The width of a span in terminal cells."""
+    kind, value = span[0], span[1]
+    if kind == "text":
+        return len(value)
+    return 2 if kind == "clip" else 1
+
+
+SHELL_PROMPT_CELLS = sum(span_cells(sp) for sp in SHELL_PROMPT)
+
+
+class Shell:
+    """The shell game's state, a pretend terminal: the lines printed so
+    far, each a list of spans, the line being typed, and the progress
+    bars still running. Enter prints the line back in rainbow colours,
+    the pictures of its letters and a progress bar; "clear", "ls",
+    "help", "date" and "whoami" do what their names say. Nothing here
+    draws; Smashbox renders the spans."""
+
+    MAX_LINES = 200
+    JOB_SECS = 1.5
+
+    def __init__(self, cols: int = 60):
+        self.cols = cols
+        self.lines: list[list[tuple]] = []
+        self.input = ""
+        self.last = ""        # the last character typed
+        self.version = 0      # bumped on every change, for render caches
+        self.jobs: list[list] = []   # [line, started, name, cells filled]
+
+    def _emit(self, spans: list[tuple]) -> list[tuple]:
+        self.lines.append(spans)
+        del self.lines[:-self.MAX_LINES]
+        return spans
+
+    def type(self, char: str, now: float) -> None:
+        if len(char) != 1 or not char.isprintable():
+            return
+        self.last = char
+        self.input += char
+        if SHELL_PROMPT_CELLS + len(self.input) >= self.cols - 1:
+            # A held key would run off the line; run what was typed.
+            self.enter(now)
+        self.version += 1
+
+    def backspace(self) -> None:
+        if self.input:
+            self.input = self.input[:-1]
+            self.version += 1
+
+    def enter(self, now: float) -> None:
+        line, self.input = self.input, ""
+        self._emit([*SHELL_PROMPT, ("text", line, SH_FG, None)])
+        self.run(line.strip(), now)
+        self.version += 1
+
+    def run(self, cmd: str, now: float) -> None:
+        word = cmd.lower()
+        if not word:
+            return
+        if word == "clear":
+            self.lines.clear()
+            self.jobs.clear()
+        elif word == "help":
+            for keys, what in (("Enter", "run the line"),
+                               ("Backspace", "erase a letter"),
+                               ("Ctrl+G", "next game"),
+                               ("Ctrl+T", "next theme")):
+                self._emit([("text", f" {keys} ", SH_BG, SH_YELLOW),
+                            ("text", f" {what}", SH_FG, None)])
+        elif word == "ls":
+            self._pictures("".join(SHELL_WORDS))
+        elif word == "date":
+            self._emit([("text", time.strftime("%A %d %B %Y  %H:%M"),
+                         SH_FROST, None)])
+        elif word == "whoami":
+            self._emit([("text", "smashbox", SH_GREEN, None)])
+        else:
+            self._emit([("text", ch, SH_RAINBOW[i % len(SH_RAINBOW)], None)
+                        for i, ch in enumerate(cmd)])
+            self._pictures(word)
+            line = self._emit([])
+            self.jobs.append([line, now, cmd, -1])
+            self.tick(now)
+
+    def _pictures(self, word: str) -> None:
+        """Print the clip and the Danish word of each letter in word that
+        has one, wrapping at the terminal's width."""
+        line: list[tuple] = []
+        used = 0
+        for i, ch in enumerate(dict.fromkeys(word)):
+            if ch not in SHELL_WORDS:
+                continue
+            clip, name = SHELL_WORDS[ch]
+            item = [("clip", clip, None, None),
+                    ("text", f" {name}  ", SH_RAINBOW[i % len(SH_RAINBOW)], None)]
+            cells = sum(span_cells(sp) for sp in item)
+            if line and used + cells > self.cols:
+                self._emit(line)
+                line, used = [], 0
+            line += item
+            used += cells
+        if line:
+            self._emit(line)
+
+    def tick(self, now: float) -> None:
+        """Advance the progress bars; a finished one says it is done."""
+        for job in list(self.jobs):
+            line, started, name, shown = job
+            frac = min(1.0, (now - started) / self.JOB_SECS)
+            # "installing NAME [BAR] 100%" in the terminal's width.
+            prefix = "installing " if self.cols >= 40 else ""
+            name = name[:max(1, self.cols - len(prefix) - 12)]
+            cells = max(4, min(24, self.cols - len(prefix) - len(name) - 8))
+            filled = int(frac * cells)
+            if filled == shown:
+                continue
+            job[3] = filled
+            if frac >= 1.0:
+                done = " installed" if len(name) + 15 <= self.cols else ""
+                line[:] = [("text", " OK ", SH_BG, SH_GREEN),
+                           ("text", f" {name}{done}", SH_GREEN, None)]
+                self.jobs.remove(job)
+            else:
+                bar = "#" * filled + "." * (cells - filled)
+                line[:] = [("text", f"{prefix}{name} ", SH_FG, None),
+                           ("text", f"[{bar}]", SH_FROST, None),
+                           ("text", f" {int(frac * 100):3d}%", SH_YELLOW, None)]
+            self.version += 1
+
+
+def shell_layout(w: int, h: int, bar: int) -> dict:
+    """The shell screen's rectangles, (x, y, w, h): the tab bar on top,
+    the status bar at the bottom, and between them the terminal pane on
+    the left and the picture and meter panes stacked on the right."""
+    gap = max(4, h // 60)
+    top, bottom = bar + gap, h - bar - gap
+    term_w = int((w - 3 * gap) * 0.64)
+    right_x = gap * 2 + term_w
+    right_w = w - right_x - gap
+    pic_h = int((bottom - top - gap) * 0.62)
+    return {
+        "tabs": (0, 0, w, bar),
+        "status": (0, h - bar, w, bar),
+        "term": (gap, top, term_w, bottom - top),
+        "picture": (right_x, top, right_w, pic_h),
+        "meter": (right_x, top + pic_h + gap, right_w, bottom - top - pic_h - gap),
+    }
+
+
+# ---------------------------------------------------------------------------
 # PaPiRus e-ink HAT
 # ---------------------------------------------------------------------------
 
@@ -1861,7 +2055,8 @@ PAPIRUS_BUTTONS = {
 }
 PAPIRUS_LABELS = {"game": "Game", "theme": "Theme", "vol-": "Vol -", "vol+": "Vol +"}
 PAPIRUS_TITLES = {"smash": "Smash", "counting": "Counting", "counting-30": "Counting to 30",
-                  "alphabet": "Alphabet", "whack-a-mole": "Whack-a-mole"}
+                  "alphabet": "Alphabet", "whack-a-mole": "Whack-a-mole",
+                  "shell": "Shell"}
 PAPIRUS_PRODUCT = "PaPiRus ePaper HAT"
 PAPIRUS_FB_NAME = "repaperdrmfb"
 PAPIRUS_CELL = (46, 34)
@@ -2549,6 +2744,30 @@ class Smashbox:
         self._banner_tex = None
         self._banner_size = (0, 0)
 
+        # ---- shell game -------------------------------------------------
+        self.font_shell = pygame.font.SysFont(
+            "dejavusansmono,freemono,monospace", int(self.size[1] * 0.038))
+        self._shell_cell = self.font_shell.size("M")[0]
+        self._shell_line_h = self.font_shell.get_linesize()
+        self._shell_bar = self._shell_line_h + max(4, self.size[1] // 100)
+        self._shell_rects = shell_layout(*self.size, self._shell_bar)
+        term = self._shell_rects["term"]
+        self.shell = Shell(cols=max(30, term[2] // self._shell_cell - 2))
+        # Render caches: the frame around the panes (rebuilt each minute,
+        # for the clock), the terminal's text (on each Shell change), the
+        # picture pane's caption, and clip-art at line height.
+        self._shell_chrome_key = None
+        self._shell_chrome_tex = None
+        self._shell_term_version = -1
+        self._shell_term_tex = None
+        self._shell_cursor = (0, 0)
+        self._shell_caption_key = None
+        self._shell_caption = (None, 0, 0)
+        self._shell_clips: dict = {}
+        # The meter pane's bars, bumped by key presses and falling back.
+        self._shell_meter = [0.0] * 12
+        self._shell_meter_at = time.monotonic()
+
         self.smashed = 0
 
         # Whack-a-mole target pool: built once after pygame.init() so the
@@ -2948,6 +3167,10 @@ class Smashbox:
             # Track the secret "supervisor" word (works in any mode).
             self._feed_supervisor_buffer(event.unicode)
 
+            if self.game_state == "shell":
+                self._shell_key(event)
+                return
+
             if self.game_state != "smash":
                 # Game mode: only the correct next key gets a reaction.
                 # During the post-hit celebration window, swallow input
@@ -2991,7 +3214,7 @@ class Smashbox:
                 # Skip the smash reaction in game modes. Corner-hold
                 # still arms the supervisor gate silently; everything else
                 # gets the gentle nope.
-                if not in_corner:
+                if not in_corner and self.game_state != "shell":
                     self._trigger_nope()
                 return
             self.burst(x, y, None)
@@ -3019,7 +3242,7 @@ class Smashbox:
             if in_corner:
                 self.corner_held_since = now
             if self.game_state != "smash":
-                if not in_corner:
+                if not in_corner and self.game_state != "shell":
                     self._trigger_nope()
                 return
             self.burst(x, y, None)
@@ -3075,7 +3298,7 @@ class Smashbox:
     # from smash: a fixed sequence the toddler can master before facing
     # random targets.
     GAME_STATES = ("smash", "counting", "alphabet", "counting-30",
-                   "whack-a-mole")
+                   "whack-a-mole", "shell")
 
     def toggle_game_mode(self):
         # Cycle through GAME_STATES, back to smash after the last.
@@ -3089,7 +3312,7 @@ class Smashbox:
         self._banner_text = None
         if self.game_state in SEQUENCES:
             self._count_pos = 1
-        if self.game_state != "smash":
+        if self.game_state not in ("smash", "shell"):
             self._pick_target()
 
     GAME_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -3400,6 +3623,12 @@ class Smashbox:
         # texture corruption on driver hiccups.
         r.draw_color = (0, 0, 0, 255)
         r.clear()
+        if self.game_state == "shell":
+            self._draw_shell()
+            self._draw_corner_indicator()
+            if self.in_supervisor_panel:
+                self._draw_supervisor_panel()
+            return
         bg = self.background_texture()
         bg.draw(dstrect=(0, 0, self.size[0], self.size[1]))
 
@@ -3615,7 +3844,181 @@ class Smashbox:
         "counting-30":  (200, 130, 150),    # soft rose
         "alphabet":     (165, 140, 200),    # soft lavender
         "whack-a-mole": (120, 150, 195),    # soft slate blue
+        "shell":        SH_FROST,
     }
+
+    # ------------------------------------------------------------- shell
+
+    def _shell_key(self, event) -> None:
+        now = time.monotonic()
+        if event.key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+            self.shell.enter(now)
+        elif event.key == pygame.K_BACKSPACE:
+            self.shell.backspace()
+        else:
+            self.shell.type(event.unicode or "", now)
+        if event.unicode:
+            n = len(self._shell_meter)
+            i = ord(event.unicode[0]) % n
+            for j, bump in ((i - 1, 0.5), (i, 1.0), ((i + 1) % n, 0.5)):
+                self._shell_meter[j] = max(self._shell_meter[j], bump)
+        self._play_for_keydown(event)
+        self.smashed += 1
+
+    def _shell_clip(self, idx: int) -> "pygame.Surface":
+        surf = self._shell_clips.get(idx)
+        if surf is None:
+            surf = CLIPART_BUILDERS[idx](self._shell_line_h)
+            self._shell_clips[idx] = surf
+        return surf
+
+    def _shell_spans(self, surf, spans, x: int, y: int) -> int:
+        """Draw a shell line's spans onto surf from (x, y); return the x
+        where the line ends."""
+        cell, lh = self._shell_cell, self._shell_line_h
+        for kind, value, fg, bg in spans:
+            wdt = span_cells((kind, value)) * cell
+            if bg is not None:
+                pygame.draw.rect(surf, bg, (x, y, wdt, lh))
+            if kind == "text":
+                if value:
+                    surf.blit(self.font_shell.render(value, True, fg), (x, y))
+            elif kind == "arrow":
+                pygame.draw.polygon(surf, fg, [(x, y), (x + wdt, y + lh // 2),
+                                               (x, y + lh - 1)])
+            elif kind == "arrow-left":
+                pygame.draw.polygon(surf, fg, [(x + wdt, y), (x, y + lh // 2),
+                                               (x + wdt, y + lh - 1)])
+            else:
+                img = self._shell_clip(value)
+                surf.blit(img, (x + (wdt - img.get_width()) // 2, y))
+            x += wdt
+        return x
+
+    def _shell_chrome(self, clock: str):
+        """The frame around the panes: tab bar, status bar, pane borders
+        and titles, as one texture."""
+        if self._shell_chrome_key == clock:
+            return self._shell_chrome_tex
+        w, h = self.size
+        rects = self._shell_rects
+        cell, lh, bar = self._shell_cell, self._shell_line_h, self._shell_bar
+        surf = pygame.Surface((w, h))
+        surf.fill(SH_BG)
+        bar_bg = (36, 41, 51)
+        ty = (bar - lh) // 2
+        for name in ("tabs", "status"):
+            pygame.draw.rect(surf, bar_bg, rects[name])
+        self._shell_spans(surf, [
+            ("text", " smashbox ", SH_BG, SH_FROST),
+            ("arrow", None, SH_FROST, SH_GREEN),
+            ("text", " 1 shell ", SH_BG, SH_GREEN),
+            ("arrow", None, SH_GREEN, SH_DIM),
+            ("text", " 2 fun ", SH_FG, SH_DIM),
+            ("arrow", None, SH_DIM, bar_bg),
+        ], 0, ty)
+        right = [("arrow-left", None, SH_PANEL, bar_bg),
+                 ("text", f" {clock} ", SH_FG, SH_PANEL)]
+        self._shell_spans(surf, right,
+                          w - sum(span_cells(sp) for sp in right) * cell, ty)
+        status = [("text", " TYPE ", SH_BG, SH_YELLOW),
+                  ("arrow", None, SH_YELLOW, bar_bg),
+                  ("text", " ", SH_FG, None)]
+        for key, what in (("Enter", "run"), ("Ctrl+G", "game"),
+                          ("Ctrl+T", "theme")):
+            status += [("text", f" {key} ", SH_BG, SH_FROST),
+                       ("text", f" {what}  ", SH_FG, None)]
+        self._shell_spans(surf, status, 0, h - bar + ty)
+        for name, title, color in (("term", " ~ shell ", SH_GREEN),
+                                   ("picture", " picture ", SH_DIM),
+                                   ("meter", " keys ", SH_DIM)):
+            pygame.draw.rect(surf, color, rects[name], width=2,
+                             border_radius=cell)
+            x, y = rects[name][0] + cell, rects[name][1] - lh // 2
+            self._shell_spans(surf, [("text", title, color, SH_BG)], x, y)
+        self._shell_chrome_key = clock
+        self._shell_chrome_tex = Texture.from_surface(self.renderer, surf)
+        return self._shell_chrome_tex
+
+    def _shell_term(self):
+        """The terminal pane's text as a texture: the last lines that fit
+        and the prompt with what is being typed; also sets the cursor's
+        position in it."""
+        if self._shell_term_version == self.shell.version:
+            return self._shell_term_tex
+        cell, lh = self._shell_cell, self._shell_line_h
+        _x, _y, tw, th = self._shell_rects["term"]
+        iw, ih = tw - 2 * cell, th - lh
+        rows = max(1, ih // lh)
+        lines = self.shell.lines[-(rows - 1):] if rows > 1 else []
+        lines = [*lines, [*SHELL_PROMPT, ("text", self.shell.input, SH_FG, None)]]
+        surf = pygame.Surface((iw, ih), pygame.SRCALPHA)
+        y = 0
+        for spans in lines:
+            end = self._shell_spans(surf, spans, 0, y)
+            y += lh
+        self._shell_cursor = (end, y - lh)
+        self._shell_term_version = self.shell.version
+        self._shell_term_tex = Texture.from_surface(self.renderer, surf)
+        return self._shell_term_tex
+
+    def _draw_shell(self) -> None:
+        r = self.renderer
+        now = time.monotonic()
+        self.shell.tick(now)
+        cell, lh = self._shell_cell, self._shell_line_h
+        w, h = self.size
+        self._shell_chrome(time.strftime("%H:%M")).draw(dstrect=(0, 0, w, h))
+
+        # Terminal pane, with a blinking block cursor.
+        tx, ty, _tw, _th = self._shell_rects["term"]
+        tex = self._shell_term()
+        ox, oy = tx + cell, ty + lh // 2
+        tex.draw(dstrect=(ox, oy, tex.width, tex.height))
+        if int(now * 2) % 2 == 0:
+            cx, cy = self._shell_cursor
+            r.draw_color = (*SH_FG, 255)
+            r.fill_rect((ox + cx, oy + cy, cell, lh))
+
+        # Picture pane: the last letter's clip-art and Danish word, or the
+        # letter itself.
+        px, py, pw, ph = self._shell_rects["picture"]
+        last = self.shell.last
+        if last:
+            size = int(min(pw, ph) * 0.70)
+            entry = SHELL_WORDS.get(last.lower())
+            if entry:
+                tex, _w, _h = self.clip_textures[entry[0]]
+                tex.alpha = 255
+            else:
+                tex, _w, _h = self._letter_texture(last.upper(), SH_FROST)
+            pic_w = size if entry else int(size * _w / max(1, _h))
+            tex.draw(dstrect=(px + (pw - pic_w) // 2, py + lh,
+                              pic_w, size))
+            if self._shell_caption_key != last:
+                word = entry[1] if entry else last
+                surf = self.font_panel.render(word, True, SH_YELLOW)
+                self._shell_caption_key = last
+                self._shell_caption = (Texture.from_surface(self.renderer, surf),
+                                       surf.get_width(), surf.get_height())
+            cap, cw, ch = self._shell_caption
+            cap.draw(dstrect=(px + (pw - cw) // 2, py + ph - ch - lh // 2, cw, ch))
+
+        # Meter pane: one bar per slot, bumped by key presses.
+        mx, my, mw, mh = self._shell_rects["meter"]
+        dt = now - self._shell_meter_at
+        self._shell_meter_at = now
+        fall = math.exp(-dt * 1.8)
+        n = len(self._shell_meter)
+        slot = (mw - 2 * cell) / n
+        base = my + mh - lh // 2
+        top = my + lh
+        for i, level in enumerate(self._shell_meter):
+            self._shell_meter[i] = level * fall
+            bh = max(2, int((base - top) * level))
+            r.draw_color = (*SH_RAINBOW[i % len(SH_RAINBOW)], 255)
+            r.fill_rect((int(mx + cell + i * slot + slot * 0.15), base - bh,
+                         max(2, int(slot * 0.7)), bh))
 
     def _draw_mode_banner(self):
         bg = self.MODE_COLORS[self.game_state]
@@ -3699,6 +4102,8 @@ class Smashbox:
 
         if self.game_state == "smash":
             game_line = "Mode:    smash (free play)   [g]"
+        elif self.game_state == "shell":
+            game_line = f"Mode:    shell ({len(self.shell.lines)} lines)   [g]"
         elif self.game_state == "whack-a-mole":
             game_line = f"Mode:    whack-a-mole  ({self.game_hits} hits)   [g]"
         else:  # sequence games

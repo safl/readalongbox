@@ -294,6 +294,77 @@ def test_a_theme_cast_fills_the_strip(app, theme):
     app.draw()
 
 
+
+def line_text(spans):
+    return "".join(v for kind, v, _fg, _bg in spans if kind == "text")
+
+
+def test_shell_runs_a_line():
+    sh = smashbox.Shell(cols=60)
+    for ch in "hgx!":
+        sh.type(ch, 0.0)
+    sh.backspace()
+    assert sh.input == "hgx" and sh.last == "!"
+    sh.enter(0.0)
+    texts = [line_text(spans) for spans in sh.lines]
+    assert texts[0].endswith(" hgx")      # the prompt and the line
+    assert texts[1] == "hgx"              # printed back in rainbow colours
+    clips = [v for kind, v, _fg, _bg in sh.lines[2] if kind == "clip"]
+    assert clips == [smashbox.CLIP_DOG, smashbox.CLIP_PIG, smashbox.CLIP_XYLOPHONE]
+    assert "hund" in texts[2] and "xylofon" in texts[2]
+    assert texts[3].startswith("installing hgx [")
+    sh.tick(smashbox.Shell.JOB_SECS)
+    assert line_text(sh.lines[3]) == " OK  hgx installed" and not sh.jobs
+
+
+@pytest.mark.parametrize("cols", [30, 45, 60])
+def test_shell_lines_fit_the_terminal(cols):
+    sh = smashbox.Shell(cols=cols)
+    for _ in range(3):
+        for ch in "hgsukbflmtvx":
+            sh.type(ch, 0.0)
+        sh.enter(0.0)
+    sh.run("ls", 0.0)
+    sh.run("help", 0.0)
+    for now in (0.5, smashbox.Shell.JOB_SECS):  # running, then finished bars
+        sh.tick(now)
+        for spans in sh.lines:
+            assert sum(smashbox.span_cells(sp) for sp in spans) <= cols
+
+
+def test_shell_commands():
+    sh = smashbox.Shell(cols=60)
+    sh.run("whoami", 0.0)
+    assert line_text(sh.lines[-1]) == "smashbox"
+    sh.run("help", 0.0)
+    assert any("Ctrl+G" in line_text(spans) for spans in sh.lines)
+    sh.run("clear", 0.0)
+    assert sh.lines == []
+    for _ in range(sh.MAX_LINES + 5):
+        sh.enter(0.0)
+    assert len(sh.lines) == sh.MAX_LINES
+
+
+def test_the_shell_game(app):
+    play(app, "shell")
+    assert app.target is None
+    for ch in "hej":
+        app.handle_event(pygame.event.Event(
+            pygame.KEYDOWN, key=ord(ch), unicode=ch, mod=0, scancode=0))
+    assert app.shell.input == "hej" and app._target_shake_until == 0.0
+    app.draw()
+    app.handle_event(pygame.event.Event(
+        pygame.KEYDOWN, key=pygame.K_RETURN, unicode="\r", mod=0, scancode=0))
+    assert app.shell.input == "" and app.shell.jobs
+    # A click is not a wrong answer in the shell.
+    app.handle_event(pygame.event.Event(
+        pygame.MOUSEBUTTONDOWN, pos=(500, 500), button=1))
+    assert app._target_shake_until == 0.0
+    app.draw()
+    chord(app, pygame.K_g, pygame.KMOD_LCTRL)
+    assert app.game_state == "smash"
+
+
 def test_sigterm_ends_the_main_loop(app):
     # SDL turns SIGTERM into a QUIT event, which run() ignores.
     previous = signal.getsignal(signal.SIGTERM)
