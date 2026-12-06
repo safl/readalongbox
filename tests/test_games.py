@@ -203,6 +203,24 @@ def test_papirus_presses_reach_the_app(app, monkeypatch):
 
 
 
+def chord(app, key, mod):
+    app.handle_event(pygame.event.Event(
+        pygame.KEYDOWN, key=key, unicode="", mod=mod, scancode=0))
+
+
+def test_ctrl_shift_shortcuts_cycle_game_and_theme(app):
+    both = pygame.KMOD_LCTRL | pygame.KMOD_LSHIFT
+    chord(app, pygame.K_g, both)
+    assert app.game_state == "counting"
+    theme = app.theme_idx
+    chord(app, pygame.K_t, both)
+    assert app.theme_idx == theme + 1
+    # The chord is not a wrong key in a game, and Ctrl alone does nothing.
+    assert app._target_shake_until == 0.0
+    chord(app, pygame.K_g, pygame.KMOD_LCTRL)
+    assert app.game_state == "counting"
+
+
 def use_theme(app, name):
     while smashbox.THEME_ORDER[app.theme_idx] != name:
         app.cycle_theme()

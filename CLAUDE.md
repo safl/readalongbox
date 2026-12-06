@@ -91,7 +91,7 @@ Uses `pygame._sdl2.video.Window` / `Renderer` / `Texture` rather than the classi
 
 ### Supervisor gate
 
-Exit is gated behind either holding the top-left `CORNER_SIZE` corner for `CORNER_HOLD_SECONDS`, or typing `SUPERVISOR_WORD` ("iddqd"). Inside the panel: `t` theme, `m` mute, `f` fullscreen, `g` mode, `r` reset, `q` quit, `Esc` resume. **Do not** add `TEXTINPUT` / `TEXTEDITING` to the `pygame.event.set_blocked` list: on Bookworm's pygame 2.1.x, that has been observed to leave `KEYDOWN.unicode` empty and silently break the iddqd backdoor. The image now has Trixie's pygame 2.6.1, where it has not been tried.
+Exit is gated behind either holding the top-left `CORNER_SIZE` corner for `CORNER_HOLD_SECONDS`, or typing `SUPERVISOR_WORD` ("iddqd"). Inside the panel: `t` theme, `m` mute, `f` fullscreen, `g` mode, `r` reset, `q` quit, `Esc` resume. Outside it, Ctrl+Shift+G cycles the game and Ctrl+Shift+T the theme (`SHORTCUTS`), so a grown-up switches without opening the panel. **Do not** add `TEXTINPUT` / `TEXTEDITING` to the `pygame.event.set_blocked` list: on Bookworm's pygame 2.1.x, that has been observed to leave `KEYDOWN.unicode` empty and silently break the iddqd backdoor. The image now has Trixie's pygame 2.6.1, where it has not been tried.
 
 ## Image build pipeline
 
