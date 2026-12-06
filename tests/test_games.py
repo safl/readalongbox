@@ -230,8 +230,8 @@ def use_theme(app, name):
 def test_a_theme_cast_plays_whack_a_mole(app, theme):
     use_theme(app, theme)
     play(app, "whack-a-mole")
-    mascot = app._mascot()
-    assert mascot in smashbox.THEME_CAST[theme]["mascots"]
+    mascot, _sample = app._mascot()
+    assert app._mascot() in smashbox.THEME_CAST[theme]["mascots"]
     app.draw()  # the home and the popping mascot render
     hit = app.target[1]
     type_keys(app, hit)
@@ -249,18 +249,31 @@ def test_a_faded_sprite_does_not_hide_the_cast(app, theme):
     use_theme(app, theme)
     play(app, "whack-a-mole")
     cast = smashbox.THEME_CAST[theme]
-    textures = [app.clip_textures[c][0] for c in (*cast["mascots"], cast["home"])]
+    clips = [c for c, _sample in cast["mascots"]]
+    textures = [app.clip_textures[c][0] for c in (*clips, cast["home"])]
     for tex in textures:
         tex.alpha = 0
     app.draw()
-    assert app.clip_textures[app._mascot()][0].alpha == 255
+    assert app.clip_textures[app._mascot()[0]][0].alpha == 255
     assert app.clip_textures[cast["home"]][0].alpha == 255
     play(app, "alphabet")
     type_keys(app, "A")
     for tex in textures:
         tex.alpha = 0
     app.draw()
-    assert app.clip_textures[cast["mascots"][0]][0].alpha == 255
+    assert app.clip_textures[clips[0]][0].alpha == 255
+
+
+def test_a_hit_plays_the_call_of_the_character_it_brings(app):
+    played = []
+    app._play = played.append  # the fixture's teardown clears it
+    use_theme(app, "farm")
+    play(app, "counting")
+    mascots = smashbox.THEME_CAST["farm"]["mascots"]
+    for n in range(1, 4):
+        played.clear()
+        type_keys(app, str(n))
+        assert played[0] is app.snd_cast[mascots[n - 1][1]]
 
 
 @pytest.mark.parametrize("theme", sorted(smashbox.THEME_CAST))

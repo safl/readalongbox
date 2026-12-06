@@ -1229,23 +1229,25 @@ CLIP_MUDDY_PIG = 33
 CLIP_PIGLET = 34
 CLIP_PUDDLE = 35
 
-# Themes whose characters take part in the target games: "mascots" fill
-# the sequence games' strip and pop out of "home" in whack-a-mole, a hit
-# plays the keyed sample "sound" in place of the chime, and the
-# row-complete fanfare throws "fanfare" clips.
+# Themes whose characters take part in the target games. "mascots" are
+# (clip, keyed sample) pairs: the characters fill the sequence games'
+# strip and pop out of "home" in whack-a-mole, and a hit plays the sample
+# of the character it brings in place of the chime. The row-complete
+# fanfare throws "fanfare" clips.
 THEME_CAST = {
     "pups": {
-        "mascots": (CLIP_PUP_FIRE, CLIP_PUP_BUILDER, CLIP_PUP_PILOT),
+        "mascots": ((CLIP_PUP_FIRE, "dog"), (CLIP_PUP_BUILDER, "dog"),
+                    (CLIP_PUP_PILOT, "dog")),
         "home": CLIP_DOGHOUSE,
-        "sound": "dog",
         "fanfare": (CLIP_PUP_FIRE, CLIP_PUP_BUILDER, CLIP_PUP_PILOT,
                     CLIP_FIRE_TRUCK),
     },
     "farm": {
-        "mascots": (CLIP_PIG, CLIP_MUDDY_PIG, CLIP_PIGLET),
+        "mascots": ((CLIP_PIG, "pig"), (CLIP_COW, "cow"),
+                    (CLIP_SHEEP, "sheep"), (CLIP_MUDDY_PIG, "pig"),
+                    (CLIP_CAT, "cat"), (CLIP_PIGLET, "pig")),
         "home": CLIP_PUDDLE,
-        "sound": "pig",
-        "fanfare": (CLIP_PIG, CLIP_MUDDY_PIG, CLIP_PIGLET, CLIP_PUDDLE),
+        "fanfare": (CLIP_PIG, CLIP_COW, CLIP_SHEEP, CLIP_CAT, CLIP_PUDDLE),
     },
 }
 
@@ -2579,8 +2581,8 @@ class Smashbox:
         self.snd_piano: list = []
         self.snd_special: dict = {}
         self.snd_counts: dict = {}
-        # Theme name → the Sound a hit plays in place of the chime.
-        self.snd_theme: dict = {}
+        # Keyed sample name → the Sound a theme character plays on a hit.
+        self.snd_cast: dict = {}
         # Per-key round-robin cycle: pygame_key → [(Sound, clip_idx), …].
         # Built below from _KEY_CYCLES_TABLE + the basename → Sound dict.
         self._key_cycles: "dict[int, list[tuple]]" = {}
@@ -2634,10 +2636,11 @@ class Smashbox:
                 if cycle:
                     self._key_cycles[key] = cycle
 
-            self.snd_theme = {
-                name: sounds_by_base[cast["sound"]]
-                for name, cast in THEME_CAST.items()
-                if cast["sound"] in sounds_by_base
+            self.snd_cast = {
+                base: sounds_by_base[base]
+                for cast in THEME_CAST.values()
+                for _clip, base in cast["mascots"]
+                if base in sounds_by_base
             }
 
             # Count words — keyed by digit, single sound, no cycle.
@@ -3160,16 +3163,17 @@ class Smashbox:
         cx, cy = self.size[0] / 2, self.size[1] / 2
         # Triple-burst celebration around the target.
         char_for_burst = self.target[1]
-        # A themed whack-a-mole hit sends the mascot flying from its home.
-        mascot = (self._mascot() if self.game_state == "whack-a-mole"
-                  else None)
+        # With a cast, the hit's character calls in place of the chime,
+        # and in whack-a-mole flies off from its home.
+        mascot = self._hit_mascot()
+        fly = mascot[0] if mascot and self.game_state == "whack-a-mole" else None
         for dx, dy in ((-1, 0), (1, 0), (0, -1)):
             self.burst(cx + dx * self.size[0] * 0.08,
                        cy + dy * self.size[1] * 0.08,
-                       char_for_burst, clip_idx=mascot)
-            mascot = None
-        theme_sound = self.snd_theme.get(THEME_ORDER[self.theme_idx])
-        self._play(theme_sound or self.snd_special.get("chime"))
+                       char_for_burst, clip_idx=fly)
+            fly = None
+        call = self.snd_cast.get(mascot[1]) if mascot else None
+        self._play(call or self.snd_special.get("chime"))
         # Layer the matched key's own sound on top of the chime — hitting
         # the "D" target in whack-a-mole also plays a dog bark, hitting
         # "1" in counting also plays "et" (once voice samples are
@@ -3475,13 +3479,25 @@ class Smashbox:
         self._target_text_tex = Texture.from_surface(self.renderer, surf)
         self._target_text_size = surf.get_size()
 
-    def _mascot(self) -> int | None:
-        """The clip of the theme character for the current whack-a-mole
-        target, or None when the theme has no characters."""
+    def _mascot(self) -> tuple | None:
+        """The (clip, sample) of the theme character for the current
+        whack-a-mole target, or None when the theme has no characters."""
         if not self.cast:
             return None
         mascots = self.cast["mascots"]
         return mascots[self.game_hits % len(mascots)]
+
+    def _hit_mascot(self) -> tuple | None:
+        """The (clip, sample) of the character a hit on the current
+        target brings: whack-a-mole's popped-up character, or the one
+        that takes the hit item's place on a sequence game's strip."""
+        if not self.cast:
+            return None
+        if self.game_state not in SEQUENCES:
+            return self._mascot()
+        mascots = self.cast["mascots"]
+        pos = self._count_pos if self._count_pos <= len(SEQUENCES[self.game_state]) else 1
+        return mascots[(pos - 1) % len(mascots)]
 
     # Seconds a mascot takes to pop up out of its home.
     MASCOT_POP_SECS = 0.35
@@ -3506,7 +3522,7 @@ class Smashbox:
         ms = int(h * 0.26 * scale)
         if ms <= 0:
             return
-        tex, _w, _h = self.clip_textures[self._mascot()]
+        tex, _w, _h = self.clip_textures[self._mascot()[0]]
         tex.alpha = 255
         my = int(h * 0.80)
         tex.draw(dstrect=(hx - ms // 2, my - ms // 2, ms, ms))
@@ -3574,7 +3590,7 @@ class Smashbox:
             # all pulsing in unison.
             pulse = 1.0 + 0.10 * math.sin(now * 6.0 + n * 0.7) if all_hit else 1.0
             if hit and mascots:
-                tex, _w, _h = self.clip_textures[mascots[(n - 1) % len(mascots)]]
+                tex, _w, _h = self.clip_textures[mascots[(n - 1) % len(mascots)][0]]
                 tex.alpha = 255  # undo a faded FloatingSprite of the clip
                 tw = th = mascot_size
             else:

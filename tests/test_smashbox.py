@@ -57,10 +57,12 @@ def test_theme_casts_name_clips_and_sounds(mixer):
     clips = range(len(smashbox.CLIPART_BUILDERS))
     assert set(smashbox.THEME_CAST) <= set(smashbox.THEME_ORDER)
     for cast in smashbox.THEME_CAST.values():
-        assert cast["mascots"] and set(cast["mascots"]) <= set(clips)
+        assert cast["mascots"]
+        for clip, sample in cast["mascots"]:
+            assert clip in clips
+            assert sample in smashbox._make_keyed_fallbacks()
         assert cast["home"] in clips
         assert set(cast["fanfare"]) <= set(clips)
-        assert cast["sound"] in smashbox._make_keyed_fallbacks()
 
 
 @pytest.mark.parametrize("shape", sorted(
