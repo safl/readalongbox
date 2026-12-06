@@ -200,28 +200,82 @@ def headless_app(tmp_path, monkeypatch):
     pygame.quit()
 
 
-def test_headless_tags_open_pause_and_switch(headless_app):
+def test_headless_tags_open_play_pause_and_switch(headless_app):
     app = headless_app
     assert app.renderer is None
     assert [b.title for b in app.books] == ["a", "b"]
     app.handle_tag("0A")
     assert app.state == "reading" and app.book.title == "a"
-    app.handle_tag("0A")
-    assert app.playback.paused
+    assert app.playback.paused  # a scanned book waits for play
     app.handle_tag("0A")
     assert not app.playback.paused
+    app.handle_tag("0A")
+    assert app.playback.paused
     app.handle_tag("0B")
-    assert app.book.title == "b" and not app.playback.paused
+    assert app.book.title == "b" and app.playback.paused
     app.handle_tag("FF")
     assert app.book.title == "b"
 
 
-def test_headless_tag_pauses_after_an_unknown_tag(headless_app):
+def test_a_waiting_book_draws_the_play_invite(tmp_path, monkeypatch):
+    pytest.importorskip("PIL")
+    import gc
+    write_book(tmp_path / "a", 'title = "a"\naudio = "audio.ogg"\nturns = [5]\ntags = ["0A"]\n')
+    pygame.quit()  # the session may have initialised the dummy driver
+    monkeypatch.setenv("SDL_VIDEODRIVER", "offscreen")
+    monkeypatch.setenv("SDL_RENDER_DRIVER", "software")
+    monkeypatch.setenv("SDL_AUDIODRIVER", "dummy")
+    monkeypatch.setenv("READALONGBOX_WINDOWED", "1")
+    monkeypatch.setenv("READALONGBOX_BOOKS_DIR", str(tmp_path))
+    monkeypatch.setattr(readalongbox, "pcsc_readers", None)
+    monkeypatch.setattr(readalongbox, "gpiozero", None)
+    monkeypatch.setattr(readalongbox, "DeviceManager", None)
+    app = readalongbox.Readalongbox()
+    try:
+        app.handle_tag("0A")
+        app.draw()
+        assert app._invite_tex is not None
+    finally:
+        app.playback.stop()
+        # Textures must go before pygame.quit(), or freeing them later crashes.
+        app.__dict__.clear()
+        gc.collect()
+        pygame.quit()
+
+
+def test_play_on_the_shelf_opens_the_book_playing(headless_app):
+    app = headless_app
+    app._shelf_key(pygame.K_SPACE)
+    assert app.state == "reading" and not app.playback.paused
+
+
+def test_headless_tag_toggles_after_an_unknown_tag(headless_app):
     app = headless_app
     app.handle_tag("0A")
     app.handle_tag("FF")  # unknown: rescans the library
     app.handle_tag("0A")
-    assert app.playback.paused
+    assert app.book.title == "a" and not app.playback.paused
+
+
+def test_louder_and_quieter_stop_at_the_ends(headless_app, capsys):
+    app = headless_app
+    top = len(readalongbox.VOLUME_DB) - 1
+    for _ in range(top + 2):
+        app.handle_button("louder")
+    assert app.volume_level == top
+    assert app.playback.gain == 1.0
+    for _ in range(top + 2):
+        app.handle_button("quieter")
+    assert app.volume_level == 0
+    assert app.playback.gain == pytest.approx(readalongbox.volume_gain(0))
+    # One line per step that changed the volume, none at either end.
+    assert capsys.readouterr().out.count("[volume]") == (top - readalongbox.VOLUME_DEFAULT) + top
+
+
+def test_volume_gains_rise_to_full():
+    gains = [readalongbox.volume_gain(i) for i in range(len(readalongbox.VOLUME_DB))]
+    assert gains == sorted(gains) and gains[-1] == 1.0 and gains[0] < 0.1
+    assert len(readalongbox.VOLUME_PITCHES) == len(readalongbox.VOLUME_DB)
 
 
 def test_rescan_prints_each_error_once(headless_app, tmp_path, capsys):
@@ -284,6 +338,10 @@ def test_tag_reader_survives_a_reader_that_fails(monkeypatch):
 def test_headless_pages_follow_the_clock(headless_app):
     app = headless_app
     app.handle_tag("0A")
+    time.sleep(0.3)
+    app.tick_reading()
+    assert app.page == 0  # waiting for play
+    app.handle_button("play")
     time.sleep(0.3)
     app.tick_reading()
     assert app.page == 1
@@ -411,6 +469,7 @@ def test_headless_buttons(mock_pins, tmp_path, monkeypatch):
         assert not lit(mock_pins, "play")
         app.handle_tag("0A")
         app.handle_buttons()
+        assert app.playback.paused  # waits for play, with the play lamp blinking
         assert lit(mock_pins, "next") and lit(mock_pins, "stop")
         press(mock_pins, "next")
         app.handle_buttons()
@@ -471,31 +530,106 @@ def _book_with_cover(tmp_path):
     return Book(tmp_path, "c", tmp_path / "audio.ogg", (5.0, 9.0), cover, (), ())
 
 
+ALL_KEYS = list(range(readalongbox.DECK_KEY_COUNT))
+KEY = {name: key for key, name in readalongbox.DECK_KEYS.items()}
+
+
 def test_deck_panel_draws_only_changes(deck_panel, tmp_path):
     assert deck_panel.status == "Stream Deck Mini"
     book = _book_with_cover(tmp_path)
     deck_panel.show(PLAYING, book, 1)
-    assert sorted(deck_panel.writes) == list(readalongbox.DECK_KEYS)
+    assert sorted(deck_panel.writes) == ALL_KEYS
     deck_panel.writes.clear()
     deck_panel.show(PLAYING, book, 1)
+    deck_panel.show(PLAYING, book, 2)  # the page is not on the deck
     assert deck_panel.writes == []
-    deck_panel.show(PLAYING, book, 2)
-    assert deck_panel.writes == [1]  # the page key
+    deck_panel.show(PLAYING, book, 2, volume=len(readalongbox.VOLUME_DB) - 1)
+    assert deck_panel.writes == [KEY["louder"]]  # goes black at the loudest
     deck_panel.writes.clear()
     deck_panel.show(readalongbox.led_states(False, False, False), None, 0)
-    assert sorted(deck_panel.writes) == list(readalongbox.DECK_KEYS)
+    # All black: louder already was, at the loudest.
+    assert sorted(deck_panel.writes) == sorted(KEY[n] for n in ("cover", "quieter", "play"))
 
 
-def test_deck_panel_queues_control_keys(deck_panel):
-    keys = {name: key for key, name in readalongbox.DECK_KEYS.items()}
-    deck_panel._on_key(deck_panel.deck, keys["play"], True)
-    deck_panel._on_key(deck_panel.deck, keys["play"], False)  # release
-    deck_panel._on_key(deck_panel.deck, keys["cover"], True)  # not a control
-    deck_panel._on_key(deck_panel.deck, keys["next"], True)
+def test_deck_panel_is_black_and_ignores_keys_without_a_book(deck_panel):
+    deck_panel.show(readalongbox.led_states(False, False, False), None, 0)
+    for key in ALL_KEYS:
+        deck_panel._on_key(deck_panel.deck, key, True)
+    assert deck_panel.presses_seen.empty()
+
+
+def test_deck_panel_queues_the_keys_that_show_something(deck_panel, tmp_path):
+    book = _book_with_cover(tmp_path)
+    deck_panel.show(readalongbox.led_states(True, True, False), book, 0, volume=0)
+    for key in ALL_KEYS:
+        deck_panel._on_key(deck_panel.deck, key, True)
+        deck_panel._on_key(deck_panel.deck, key, False)
     seen = []
     while not deck_panel.presses_seen.empty():
         seen.append(deck_panel.presses_seen.get_nowait())
-    assert seen == ["play", "next"]
+    # The cover plays as the play key does; quieter is black at the quietest.
+    assert seen == ["play", "louder", "play"]
+
+
+def test_deck_panel_draws_a_held_key_pressed_in(deck_panel, tmp_path):
+    book = _book_with_cover(tmp_path)
+    deck_panel.show(PLAYING, book, 0)
+    for name in ("play", "cover", "louder"):
+        deck_panel.writes.clear()
+        deck_panel._on_key(deck_panel.deck, KEY[name], True)
+        deck_panel.show(PLAYING, book, 0)
+        deck_panel._on_key(deck_panel.deck, KEY[name], False)
+        deck_panel.show(PLAYING, book, 0)
+        assert deck_panel.writes == [KEY[name], KEY[name]]
+
+
+def test_deck_panel_pulses_the_play_key_while_a_book_waits(deck_panel, monkeypatch, tmp_path):
+    book = _book_with_cover(tmp_path)
+    waiting = readalongbox.led_states(True, True, False)
+    now = [100.0]
+    monkeypatch.setattr(readalongbox.time, "monotonic", lambda: now[0])
+    deck_panel.show(waiting, book, 0)
+    deck_panel.writes.clear()
+    deck_panel.show(waiting, book, 0)
+    assert deck_panel.writes == []  # the same step of the pulse
+    step = readalongbox.DECK_PULSE_SECS / readalongbox.DECK_PULSE_STEPS
+    for _ in range(readalongbox.DECK_PULSE_STEPS):
+        now[0] += step
+        deck_panel.show(waiting, book, 0)
+    assert set(deck_panel.writes) == {KEY["play"]}
+    assert len(deck_panel.writes) >= readalongbox.DECK_PULSE_STEPS - 1
+
+
+def test_deck_pulse_rises_and_falls():
+    step = readalongbox.DECK_PULSE_SECS / readalongbox.DECK_PULSE_STEPS
+    glows = [readalongbox.deck_pulse((i + 0.5) * step)
+             for i in range(readalongbox.DECK_PULSE_STEPS)]
+    assert glows[0] == 0.0 and max(glows) == 1.0
+    assert all(0.0 <= g <= 1.0 for g in glows)
+
+
+def _differ(a, b):
+    from PIL import ImageChops
+    return ImageChops.difference(a, b).getbbox() is not None
+
+
+def test_deck_faces_show_the_state():
+    pytest.importorskip("PIL")
+    color = readalongbox.ICON_COLORS["play"]
+    lit = readalongbox.deck_key_image("play", color, 80)
+    off = readalongbox.deck_key_image("play", readalongbox.ICON_OFF, 80)
+    held = readalongbox.deck_key_image("play", color, 80, held=True)
+    glow = readalongbox.deck_key_image("play", color, 80, glow=1.0)
+    assert lit.size == (80, 80)
+    assert _differ(lit, off) and _differ(lit, held) and _differ(lit, glow)
+    # The unavailable key is darker than the lit one.
+    assert sum(off.convert("L").tobytes()) < sum(lit.convert("L").tobytes()) / 2
+    louder = readalongbox.deck_volume_image("louder", 80)
+    quieter = readalongbox.deck_volume_image("quieter", 80)
+    assert _differ(louder, quieter)
+    assert _differ(louder, readalongbox.deck_volume_image("louder", 80, held=True))
+    # The louder key shows more white: a bigger speaker and its waves.
+    assert sum(louder.convert("L").tobytes()) > sum(quieter.convert("L").tobytes())
 
 
 def test_deck_panel_reconnects(deck_panel, monkeypatch):
@@ -529,7 +663,7 @@ def test_deck_panel_keeps_the_deck_when_a_cover_does_not_decode(deck_panel, tmp_
     book = Book(tmp_path, "c", tmp_path / "audio.ogg", (), _bomb_png(tmp_path / "c.png"), (), ())
     deck_panel.show(PLAYING, book, 0)
     assert deck_panel.deck is not None
-    assert sorted(deck_panel.writes) == list(readalongbox.DECK_KEYS)
+    assert sorted(deck_panel.writes) == ALL_KEYS
 
 
 class _Deck:
@@ -563,9 +697,10 @@ def test_deck_panel_closes_a_deck_it_cannot_set_up(monkeypatch):
     assert deck.closed
 
 
-def test_deck_layout_covers_every_control():
-    controls = [n for n in readalongbox.DECK_KEYS.values() if n in readalongbox.BUTTONS]
-    assert sorted(controls) == sorted(readalongbox.BUTTONS)
+def test_deck_layout_fits_the_mini():
+    assert set(readalongbox.DECK_KEYS.values()) == {"cover", "quieter", "louder", "play"}
+    assert all(0 <= key < readalongbox.DECK_KEY_COUNT for key in readalongbox.DECK_KEYS)
+    assert KEY["play"] == 4  # the middle of the bottom row, nearest the child
 
 
 def test_papirus_hat_present(tmp_path):
@@ -576,14 +711,12 @@ def test_papirus_hat_present(tmp_path):
     assert not readalongbox.papirus_hat_present(tmp_path)
 
 
-def test_papirus_buttons_follow_the_deck_controls():
+def test_papirus_buttons_are_the_arcade_controls():
     pins = [pin for pin, _x in readalongbox.PAPIRUS_BUTTONS.values()]
     assert len(pins) == len(set(pins)) == len(readalongbox.BUTTONS)
     assert readalongbox.PAPIRUS_BUTTONS.keys() == readalongbox.BUTTONS.keys()
-    # Left to right as the deck's control row: stop, prev, play, next.
     xs = sorted(readalongbox.PAPIRUS_BUTTONS, key=lambda n: readalongbox.PAPIRUS_BUTTONS[n][1])
-    row = [readalongbox.DECK_KEYS[k] for k in (2, 3, 4, 5)]
-    assert xs == ["stop", "prev", "play", "next"] and sorted(row) == sorted(xs)
+    assert xs == ["stop", "prev", "play", "next"]
     # Pressing the leftmost button must do what the leftmost label says.
     assert [readalongbox.PAPIRUS_BUTTONS[n][0] for n in xs] == [21, 20, 26, 16]
 

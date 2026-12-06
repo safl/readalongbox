@@ -42,6 +42,7 @@ if any(a in ("--version", "-V") for a in sys.argv[1:]):
 import array
 import fcntl
 import bisect
+import functools
 import math
 import os
 import queue
@@ -92,7 +93,7 @@ except ImportError:
     gpiozero = None  # type: ignore[assignment]
 
 try:
-    from PIL import Image, ImageDraw, ImageFont, ImageOps  # noqa: E402
+    from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps  # noqa: E402
 except ImportError:
     Image = None  # type: ignore[assignment]
 
@@ -414,6 +415,19 @@ BUTTONS = {
     "next": (22, 13),
     "stop": (23, 26),
 }
+# Volume levels of the recording below the jack's cap, quietest first, and
+# the pitch of the tone that plays each one when the volume key is pressed
+# while no book plays.
+VOLUME_DB = (-24.0, -18.0, -12.0, -6.0, 0.0)
+VOLUME_PITCHES = (523.0, 587.0, 659.0, 784.0, 880.0)
+VOLUME_DEFAULT = 3
+
+
+def volume_gain(level: int) -> float:
+    """The mixer volume, 0 to 1, of VOLUME_DB[level]."""
+    return 10 ** (VOLUME_DB[level] / 20)
+
+
 BUTTON_KEYS = {
     "play": pygame.K_SPACE,
     "prev": pygame.K_LEFT,
@@ -454,7 +468,8 @@ class ButtonPanel:
             self.close()
             self.status = f"unavailable ({type(e).__name__}: {e})"
 
-    def show(self, states: dict[str, str], book: Book | None = None, page: int = 0):
+    def show(self, states: dict[str, str], book: Book | None = None, page: int = 0,
+             volume: int = VOLUME_DEFAULT):
         for name, state in states.items():
             led = self._leds.get(name)
             if led is None or self._shown.get(name) == state:
@@ -474,37 +489,203 @@ class ButtonPanel:
         self._leds.clear()
 
 
-# Stream Deck Mini keys, numbered from the top left, row by row. The
-# controls sit on the bottom row, nearest the child.
-DECK_KEYS = {0: "cover", 1: "page", 2: "stop", 3: "prev", 4: "play", 5: "next"}
+# Stream Deck Mini keys, numbered from the top left, row by row, laid out
+# for a child of three: the book's cover, quieter and louder on the top
+# row, and play alone in the middle of the bottom row, nearest the child.
+# The keys left out stay black. Paging and stop are on the keyboard.
+DECK_KEYS = {0: "cover", 1: "quieter", 2: "louder", 4: "play"}
+DECK_KEY_COUNT = 6
 DECK_FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 ICON_COLORS = {"play": (80, 200, 120), "prev": (90, 160, 255),
                "next": (90, 160, 255), "stop": (240, 90, 90)}
 ICON_OFF = (60, 60, 70)
 
 
+ICON_SHAPES = {
+    "play": [("poly", ((0.33, 0.22), (0.33, 0.78), (0.79, 0.5)))],
+    "pause": [("rect", (0.28, 0.24, 0.43, 0.76)), ("rect", (0.57, 0.24, 0.72, 0.76))],
+    "prev": [("rect", (0.22, 0.24, 0.32, 0.76)),
+             ("poly", ((0.78, 0.24), (0.78, 0.76), (0.36, 0.5)))],
+    "next": [("rect", (0.68, 0.24, 0.78, 0.76)),
+             ("poly", ((0.22, 0.24), (0.22, 0.76), (0.64, 0.5)))],
+    "stop": [("rect", (0.27, 0.27, 0.73, 0.73))],
+}
+# The deck's key faces are drawn this many times larger and scaled down,
+# since ImageDraw draws without anti-aliasing.
+DECK_SUPERSAMPLE = 4
+DECK_BOOK_COLOR = (240, 150, 50)
+DECK_VOLUME_COLOR = (30, 170, 200)
+# One breath of the play key that invites a press, and the faces per breath.
+DECK_PULSE_SECS = 1.6
+DECK_PULSE_STEPS = 12
+
+
+def deck_pulse(now: float) -> float:
+    """How far into its breath, 0 to 1 and back, the inviting play key is,
+    in DECK_PULSE_STEPS steps, so that the faces can be cached."""
+    step = int(now / DECK_PULSE_SECS * DECK_PULSE_STEPS) % DECK_PULSE_STEPS
+    return round((1 - math.cos(2 * math.pi * step / DECK_PULSE_STEPS)) / 2, 3)
+
+
+def _draw_symbol(d, icon: str, size: int, fill, round_px: int = 0,
+                 dx: float = 0, dy: float = 0, scale: float = 1.0):
+    """The shapes of ICON_SHAPES[icon] in a square of ``size`` pixels,
+    scaled about its centre and moved by (dx, dy); ``round_px`` rounds the
+    corners, which grows the triangles by that much."""
+    def pt(x, y):
+        return (((x - 0.5) * scale + 0.5) * size + dx, ((y - 0.5) * scale + 0.5) * size + dy)
+
+    for kind, xy in ICON_SHAPES[icon]:
+        if kind == "rect":
+            box = (*pt(xy[0], xy[1]), *pt(xy[2], xy[3]))
+            d.rounded_rectangle(box, radius=round_px, fill=fill)
+            continue
+        points = [pt(x, y) for x, y in xy]
+        d.polygon(points, fill=fill)
+        if round_px:
+            d.line([*points, points[0]], fill=fill, width=2 * round_px, joint="curve")
+            for x, y in points:
+                d.ellipse((x - round_px, y - round_px, x + round_px, y + round_px), fill=fill)
+
+
 def draw_icon(icon: str, color: tuple, size: int):
-    """A PIL image of the "play", "pause", "prev", "next" or "stop" symbol."""
+    """A PIL image of the "play", "pause", "prev", "next" or "stop" symbol
+    on black, with square corners for the 1-bit PaPiRus panel."""
     img = Image.new("RGB", (size, size), "black")
-    d = ImageDraw.Draw(img)
+    _draw_symbol(ImageDraw.Draw(img), icon, size, color)
+    return img
+
+
+def _mix(a: tuple, b: tuple, t: float) -> tuple:
+    return tuple(round(x + (y - x) * t) for x, y in zip(a, b, strict=True))
+
+
+def _deck_tile(size: int, top: tuple, bottom: tuple, rim: tuple, gloss: float):
+    """A rounded tile on black, shaded from ``top`` to ``bottom``, with a
+    ``rim`` outline and a white highlight of opacity ``gloss`` over its
+    upper half, and the tile's mask. ``size`` is the supersampled size."""
+    inset, radius = round(size * 0.04), round(size * 0.22)
+    box = (inset, inset, size - 1 - inset, size - 1 - inset)
+    mask = Image.new("L", (size, size), 0)
+    ImageDraw.Draw(mask).rounded_rectangle(box, radius=radius, fill=255)
+    shade = Image.linear_gradient("L").resize((size, size))
+    tile = Image.composite(Image.new("RGB", (size, size), bottom),
+                           Image.new("RGB", (size, size), top), shade)
+    img = Image.new("RGB", (size, size), "black")
+    img.paste(tile, mask=mask)
+    if gloss:
+        shine = Image.new("L", (size, size), 0)
+        ImageDraw.Draw(shine).ellipse((size * 0.08, -size * 0.38, size * 0.92, size * 0.44),
+                                      fill=255)
+        shine = ImageChops.multiply(shine, mask).point(lambda v: round(v * gloss))
+        img.paste((255, 255, 255), mask=shine)
+    ImageDraw.Draw(img).rounded_rectangle(box, radius=radius, outline=rim,
+                                          width=max(1, round(size * 0.015)))
+    return img, mask
+
+
+def _drop_shadow(img, shape, size: int, opacity: float):
+    """Darkens ``img`` under the L image ``shape``, blurred and moved down."""
+    shadow = shape.filter(ImageFilter.GaussianBlur(size * 0.025))
+    shadow = ImageChops.offset(shadow, 0, round(size * 0.035)).point(lambda v: round(v * opacity))
+    img.paste((0, 0, 0), mask=shadow)
+
+
+@functools.lru_cache(maxsize=64)
+def deck_key_image(icon: str, color: tuple, size: int, held: bool = False, glow: float = 0.0):
+    """A Stream Deck key face: the symbol in white on a glossy tile of
+    ``color``, or in grey on a flat dark tile when ``color`` is ICON_OFF;
+    ``held`` draws the tile pressed in, and ``glow``, 0 to 1, brightens the
+    tile and grows the symbol, a step of the play key's breath. Cached,
+    since the breath cycles through DECK_PULSE_STEPS faces."""
+    s = size * DECK_SUPERSAMPLE
+    lit = color != ICON_OFF
+    if not lit:
+        img, _ = _deck_tile(s, (58, 62, 78), (30, 32, 42), (74, 78, 96), 0.06)
+        fill = (104, 110, 128)
+    elif held:
+        img, _ = _deck_tile(s, _mix(color, (0, 0, 0), 0.55), _mix(color, (0, 0, 0), 0.2),
+                            _mix(color, (0, 0, 0), 0.4), 0)
+        fill = (235, 235, 235)
+    else:
+        img, _ = _deck_tile(s, _mix(color, (255, 255, 255), 0.3 + 0.35 * glow),
+                            _mix(color, (0, 0, 0), 0.45 - 0.3 * glow),
+                            _mix(color, (255, 255, 255), 0.5 + 0.5 * glow), 0.28)
+        fill = (255, 255, 255)
+    dy, scale = (s * 0.02, 0.92) if held else (0, 1.0 + 0.1 * glow)
+    shape = Image.new("L", (s, s), 0)
+    _draw_symbol(ImageDraw.Draw(shape), icon, s, 255, round(s * 0.035), dy=dy, scale=scale)
+    if lit and not held:
+        _drop_shadow(img, shape, s, 0.55)
+    img.paste(fill, mask=shape)
+    return img.resize((size, size), Image.LANCZOS)
+
+
+@functools.lru_cache(maxsize=4)
+def deck_book_image(size: int):
+    """The cover key's face for a book without a cover: an open book on an
+    orange tile."""
+    s = size * DECK_SUPERSAMPLE
+    c = DECK_BOOK_COLOR
+    img, _ = _deck_tile(s, _mix(c, (255, 255, 255), 0.3), _mix(c, (0, 0, 0), 0.45),
+                        _mix(c, (255, 255, 255), 0.5), 0.28)
 
     def pts(*xy):
-        return [(x * size, y * size) for x, y in xy]
+        return [(x * s, y * s) for x, y in xy]
 
-    if icon == "play":
-        d.polygon(pts((0.32, 0.22), (0.32, 0.78), (0.78, 0.5)), fill=color)
-    elif icon == "pause":
-        d.rectangle(pts((0.28, 0.24), (0.43, 0.76)), fill=color)
-        d.rectangle(pts((0.57, 0.24), (0.72, 0.76)), fill=color)
-    elif icon == "prev":
-        d.rectangle(pts((0.22, 0.24), (0.32, 0.76)), fill=color)
-        d.polygon(pts((0.78, 0.24), (0.78, 0.76), (0.36, 0.5)), fill=color)
-    elif icon == "next":
-        d.rectangle(pts((0.68, 0.24), (0.78, 0.76)), fill=color)
-        d.polygon(pts((0.22, 0.24), (0.22, 0.76), (0.64, 0.5)), fill=color)
-    elif icon == "stop":
-        d.rectangle(pts((0.27, 0.27), (0.73, 0.73)), fill=color)
-    return img
+    left = pts((0.5, 0.36), (0.2, 0.3), (0.2, 0.7), (0.5, 0.76))
+    right = pts((0.5, 0.36), (0.8, 0.3), (0.8, 0.7), (0.5, 0.76))
+    shape = Image.new("L", (s, s), 0)
+    sd = ImageDraw.Draw(shape)
+    sd.polygon(left, fill=255)
+    sd.polygon(right, fill=255)
+    _drop_shadow(img, shape, s, 0.55)
+    d = ImageDraw.Draw(img)
+    d.polygon(left, fill=(255, 255, 255))
+    d.polygon(right, fill=(245, 240, 230))
+    line, ink = max(2, round(s * 0.018)), _mix(c, (90, 90, 90), 0.5)
+    for i in range(4):
+        y = 0.4 + i * 0.075
+        d.line(pts((0.26, y - 0.01), (0.44, y + 0.015)), fill=ink, width=line)
+        d.line(pts((0.56, y + 0.015), (0.74, y - 0.01)), fill=ink, width=line)
+    d.line(pts((0.5, 0.36), (0.5, 0.76)), fill=_mix(c, (0, 0, 0), 0.3), width=line)
+    return img.resize((size, size), Image.LANCZOS)
+
+
+
+@functools.lru_cache(maxsize=8)
+def deck_volume_image(direction: str, size: int, held: bool = False):
+    """The face of the "louder" key, a big speaker sending out three big
+    sound waves, or of the "quieter" key, a small speaker without any."""
+    s = size * DECK_SUPERSAMPLE
+    c = DECK_VOLUME_COLOR
+    if held:
+        img, _ = _deck_tile(s, _mix(c, (0, 0, 0), 0.55), _mix(c, (0, 0, 0), 0.2),
+                            _mix(c, (0, 0, 0), 0.4), 0)
+    else:
+        img, _ = _deck_tile(s, _mix(c, (255, 255, 255), 0.3), _mix(c, (0, 0, 0), 0.45),
+                            _mix(c, (255, 255, 255), 0.5), 0.28)
+    loud = direction == "louder"
+    scale, cx, cy = (1.0, 0.36, 0.5) if loud else (0.55, 0.5, 0.5)
+    dy = s * 0.02 if held else 0
+
+    def pt(x, y):
+        return ((cx + (x - 0.36) * scale) * s, (cy + (y - 0.5) * scale) * s + dy)
+
+    shape = Image.new("L", (s, s), 0)
+    d = ImageDraw.Draw(shape)
+    d.rounded_rectangle((*pt(0.12, 0.38), *pt(0.25, 0.62)), radius=round(s * 0.02 * scale),
+                        fill=255)
+    d.polygon([pt(0.22, 0.38), pt(0.44, 0.2), pt(0.44, 0.8), pt(0.22, 0.62)], fill=255)
+    if loud:
+        for i in range(3):
+            r = s * (0.14 + 0.12 * i)
+            x, y = pt(0.44, 0.5)
+            d.arc((x - r, y - r, x + r, y + r), -50, 50, fill=255, width=round(s * 0.055))
+    if not held:
+        _drop_shadow(img, shape, s, 0.55)
+    img.paste((255, 255, 255), mask=shape)
+    return img.resize((size, size), Image.LANCZOS)
 
 
 def deck_icon(name: str, state: str, blink_on: bool) -> tuple[str, tuple]:
@@ -520,10 +701,13 @@ def deck_icon(name: str, state: str, blink_on: bool) -> tuple[str, tuple]:
     return name, color if state == "on" else ICON_OFF
 
 
+
 class StreamDeckPanel:
-    """A Stream Deck as the control panel: four control keys, the cover and
-    the page number. Key presses arrive on the library's reader thread and
-    are queued for the main loop. A deck plugged in later is found within
+    """A Stream Deck as a child's control panel, laid out by DECK_KEYS.
+    Without a book every key is black; with one, the keys that do
+    something show it, and only those react. The cover plays as the play
+    key does. Key presses arrive on the library's reader thread and are
+    queued for the main loop. A deck plugged in later is found within
     RETRY_SECONDS; one unplugged is dropped and looked for again."""
 
     RETRY_SECONDS = 5.0
@@ -535,6 +719,8 @@ class StreamDeckPanel:
         self.deck = None
         self.status = "no deck"
         self._shown: dict[int, tuple] = {}
+        self._held: set[int] = set()
+        self._active: set[str] = set()
         self._tried_at = 0.0
         self._connect()
 
@@ -545,7 +731,7 @@ class StreamDeckPanel:
         except Exception as e:  # no hidapi backend
             self.status = f"unavailable ({type(e).__name__}: {e})"
             return
-        decks = [d for d in decks if d.is_visual() and d.key_count() >= len(DECK_KEYS)]
+        decks = [d for d in decks if d.is_visual() and d.key_count() >= DECK_KEY_COUNT]
         decks.sort(key=lambda d: d.deck_type() != "Stream Deck Mini")
         if not decks:
             self.status = "no deck"
@@ -565,15 +751,20 @@ class StreamDeckPanel:
             return
         self.deck = deck
         self._shown = {}
+        self._active = set()
         self.status = deck.deck_type()
         print(f"[deck] {self.status}", flush=True)
 
     def _on_key(self, _deck, key: int, pressed: bool):
         name = DECK_KEYS.get(key)
-        if pressed and name in BUTTONS:
-            self.presses.put(name)
+        if not pressed:
+            self._held.discard(key)
+        elif name in self._active:
+            self._held.add(key)
+            self.presses.put("play" if name == "cover" else name)
 
-    def show(self, states: dict[str, str], book: Book | None = None, page: int = 0):
+    def show(self, states: dict[str, str], book: Book | None = None, page: int = 0,
+             volume: int = VOLUME_DEFAULT):
         if self.deck is None:
             if time.monotonic() - self._tried_at >= self.RETRY_SECONDS:
                 self._connect()
@@ -582,14 +773,9 @@ class StreamDeckPanel:
         if not self.deck.connected():
             self.close()
             return
-        blink_on = int(time.monotonic() * 2) % 2 == 0
-        for key, name in DECK_KEYS.items():
-            if name == "cover":
-                want = (name, book.cover if book else None)
-            elif name == "page":
-                want = (name, (page + 1, book.page_count) if book else None)
-            else:
-                want = (name, *deck_icon(name, states[name], blink_on))
+        wants = self._wants(states, book, volume)
+        self._active = {DECK_KEYS[key] for key, want in wants.items() if want[0] != "blank"}
+        for key, want in wants.items():
             if self._shown.get(key) == want:
                 continue
             try:
@@ -601,27 +787,50 @@ class StreamDeckPanel:
                 return
             self._shown[key] = want
 
+    def _wants(self, states: dict[str, str], book: Book | None, volume: int) -> dict:
+        """What each key shows, as the arguments of its face: ("blank",)
+        for a key that does nothing now."""
+        glow = deck_pulse(time.monotonic())
+        wants = {}
+        for key in range(DECK_KEY_COUNT):
+            name = DECK_KEYS.get(key)
+            held = key in self._held
+            want: tuple = ("blank",)
+            if book is None or name is None:
+                pass
+            elif name == "cover":
+                want = (name, book.cover, held)
+            elif ((name == "quieter" and volume > 0)
+                  or (name == "louder" and volume < len(VOLUME_DB) - 1)):
+                want = ("volume", name, held)
+            elif name == "play" and states["play"] != "off":
+                icon, color = deck_icon(name, states[name], True)
+                pulse = glow if states[name] == "blink" and not held else 0.0
+                want = (name, icon, color, held, pulse)
+            wants[key] = want
+        return wants
+
     def _render(self, want: tuple):
         size = self.deck.key_image_format()["size"][0]
         name, *rest = want
-        if name == "cover":
-            if rest[0] is not None:
-                try:
-                    return PILHelper.create_scaled_image(self.deck, Image.open(rest[0]))
-                except Exception as e:  # Pillow raises more than OSError
-                    print(f"[deck] {rest[0]}: {e}", flush=True)
+        if name == "blank":
             return PILHelper.create_image(self.deck)
-        if name == "page":
-            img = PILHelper.create_image(self.deck)
-            if rest[0] is not None:
-                draw = ImageDraw.Draw(img)
-                _draw_centered(draw, (size / 2, size * 0.42), str(rest[0][0]),
-                               _deck_font(size // 3), ACCENT)
-                _draw_centered(draw, (size / 2, size * 0.78), f"/ {rest[0][1]}",
-                               _deck_font(size // 5), DIM)
-            return img
-        icon, color = rest
-        return draw_icon(icon, color, size)
+        if name == "cover":
+            path, held = rest
+            img = None
+            if path is not None:
+                try:
+                    img = _rounded(ImageOps.fit(Image.open(path).convert("RGB"),
+                                                (size, size), Image.LANCZOS))
+                except Exception as e:  # Pillow raises more than OSError
+                    print(f"[deck] {path}: {e}", flush=True)
+            if img is None:
+                img = deck_book_image(size)
+            return img.point(lambda v: v * 6 // 10) if held else img
+        if name == "volume":
+            return deck_volume_image(rest[0], size, rest[1])
+        icon, color, held, glow = rest
+        return deck_key_image(icon, color, size, held, glow)
 
     def close(self):
         if self.deck is not None:
@@ -631,7 +840,19 @@ class StreamDeckPanel:
             except Exception:
                 pass
         self.deck = None
+        self._active = set()
         self.status = "no deck"
+
+
+def _rounded(img):
+    """``img`` with its corners cut round, as the deck's tiles are."""
+    s = DECK_SUPERSAMPLE
+    mask = Image.new("L", (img.width * s, img.height * s), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, mask.width - 1, mask.height - 1),
+                                           radius=round(mask.width * 0.18), fill=255)
+    out = Image.new("RGB", img.size, "black")
+    out.paste(img.convert("RGB"), mask=mask.resize(img.size, Image.LANCZOS))
+    return out
 
 
 def _deck_font(size: int):
@@ -811,7 +1032,8 @@ class PapirusPanel:
             print(f"[papirus] {self.fb} {self.size[0]}x{self.size[1]}", flush=True)
             return
 
-    def show(self, states: dict[str, str], book: Book | None = None, page: int = 0):
+    def show(self, states: dict[str, str], book: Book | None = None, page: int = 0,
+             volume: int = VOLUME_DEFAULT):
         if self.fb is None:
             if time.monotonic() - self._tried_at >= self.RETRY_SECONDS:
                 self._find_display()
@@ -856,20 +1078,26 @@ class Playback:
     def __init__(self, audio_ok: bool):
         self.audio_ok = audio_ok
         self.muted = False
+        self.gain = 1.0
         self.paused = False
         self.end_after: float | None = None
         self._offset = 0.0
         self._wall_start = 0.0
 
-    def start(self, book: Book, at: float = 0.0):
-        self.paused = False
+    def start(self, book: Book, at: float = 0.0, paused: bool = False):
+        """Plays ``book`` from ``at`` seconds, or holds it there, paused."""
+        self.paused = paused
         self._offset = max(0.0, at)
         self.end_after = None
         if self.audio_ok:
             try:
                 pygame.mixer.music.load(str(book.audio))
-                pygame.mixer.music.set_volume(0.0 if self.muted else 1.0)
+                # Silent until paused, so a held book plays no first samples.
+                pygame.mixer.music.set_volume(0.0)
                 pygame.mixer.music.play(start=self._offset)
+                if paused:
+                    pygame.mixer.music.pause()
+                self._apply_gain()
                 return
             except pygame.error as e:
                 print(f"[play] {book.audio}: {e}", flush=True)
@@ -895,8 +1123,15 @@ class Playback:
 
     def set_muted(self, muted: bool):
         self.muted = muted
+        self._apply_gain()
+
+    def set_gain(self, gain: float):
+        self.gain = gain
+        self._apply_gain()
+
+    def _apply_gain(self):
         if self.audio_ok:
-            pygame.mixer.music.set_volume(0.0 if muted else 1.0)
+            pygame.mixer.music.set_volume(0.0 if self.muted else self.gain)
 
     def position(self) -> float:
         if self.end_after is not None:
@@ -996,6 +1231,10 @@ class Readalongbox:
         self.state = "shelf"
         self.book: Book | None = None
         self.playback = Playback(self.audio_ok)
+        self.volume_level = VOLUME_DEFAULT
+        self.playback.set_gain(volume_gain(self.volume_level))
+        self._volume_tones: dict[int, object] = {}
+        self._invite_tex = None
         self.page = 0
         self.turned_at = 0.0
         self.finished_at: float | None = None
@@ -1138,7 +1377,9 @@ class Readalongbox:
 
     # ------------------------------------------------------------ reading
 
-    def open_book(self, book: Book):
+    def open_book(self, book: Book, paused: bool = True):
+        """Opens ``book`` on its first page. A book opened by its tag waits
+        for play; one chosen on the shelf with play starts at once."""
         print(f"[play] {book.title} ({book.path})", flush=True)
         self.book = book
         self.state = "reading"
@@ -1147,7 +1388,7 @@ class Readalongbox:
         self._prev_page_tex = None
         self._page_tex = self._load_page(0)
         self.turned_at = time.monotonic()
-        self.playback.start(book)
+        self.playback.start(book, paused=paused)
 
     def close_book(self):
         self.playback.stop()
@@ -1232,16 +1473,40 @@ class Readalongbox:
         states = led_states(self.state == "reading", self.playback.paused,
                             self.finished_at is not None)
         for panel in self.panels:
-            panel.show(states, self.book, self.page)
+            panel.show(states, self.book, self.page, self.volume_level)
 
     def handle_button(self, name: str):
         print(f"[button] {name}", flush=True)
         if self.in_panel:
             return
-        if self.state == "reading":
+        if name in ("louder", "quieter"):
+            self.step_volume(1 if name == "louder" else -1)
+        elif self.state == "reading":
             self._reading_key(BUTTON_KEYS[name])
         elif not self.headless:  # the shelf is not visible headless
             self._shelf_key(BUTTON_KEYS[name])
+
+    def step_volume(self, step: int):
+        """One step of VOLUME_DB louder or quieter, stopping at either end.
+        While no book plays, a tone at the new volume lets the child hear it."""
+        level = max(0, min(len(VOLUME_DB) - 1, self.volume_level + step))
+        if level == self.volume_level:
+            return
+        self.volume_level = level
+        gain = volume_gain(self.volume_level)
+        self.playback.set_gain(gain)
+        print(f"[volume] {VOLUME_DB[self.volume_level]:+.0f} dB", flush=True)
+        playing = (self.state == "reading" and not self.playback.paused
+                   and self.finished_at is None)
+        if not self.audio_ok or playing or self.playback.muted:
+            return
+        snd = self._volume_tones.get(self.volume_level)
+        if snd is None:
+            rate = pygame.mixer.get_init()[0]
+            snd = pygame.mixer.Sound(buffer=tone((VOLUME_PITCHES[self.volume_level],), 0.15, rate))
+            self._volume_tones[self.volume_level] = snd
+        snd.set_volume(gain)
+        snd.play()
 
     def handle_event(self, event):
         now = time.monotonic()
@@ -1284,7 +1549,7 @@ class Readalongbox:
         elif key in (pygame.K_RIGHT, pygame.K_DOWN):
             self.shelf_idx = (self.shelf_idx + 1) % len(self.books)
         elif key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
-            self.open_book(self.books[self.shelf_idx])
+            self.open_book(self.books[self.shelf_idx], paused=False)
 
     def _reading_key(self, key):
         if key in (pygame.K_SPACE, pygame.K_RETURN, pygame.K_KP_ENTER):
@@ -1414,17 +1679,26 @@ class Readalongbox:
             total = self.text_texture(f"/ {self.book.page_count}", self.font_small, DIM)
             self._blit(total, w * 0.75, h * 0.68)
         if self.playback.paused:
-            self._draw_pause_symbol()
+            self._draw_play_invite()
 
-    def _draw_pause_symbol(self):
+    def _draw_play_invite(self):
+        """Dims the page under a play symbol that breathes with the deck's
+        play key, while the book waits for a press of play."""
         w, h = self.size
         r = self.renderer
-        r.draw_color = (0, 0, 0, 140)
+        r.draw_blend_mode = pygame.BLENDMODE_BLEND
+        r.draw_color = (0, 0, 0, 120)
         r.fill_rect((0, 0, w, h))
-        bar_w, bar_h = int(h * 0.06), int(h * 0.25)
-        r.draw_color = (*FG, 255)
-        for dx in (-1.4, 0.4):
-            r.fill_rect((int(w / 2 + dx * bar_w), int(h / 2 - bar_h / 2), bar_w, bar_h))
+        r.draw_blend_mode = pygame.BLENDMODE_NONE
+        if self._invite_tex is None:
+            img = deck_key_image("play", ICON_COLORS["play"], int(h * 0.3)) if Image else None
+            if img is None:
+                return
+            surf = pygame.image.frombytes(img.tobytes(), img.size, "RGB")
+            surf.set_colorkey((0, 0, 0))
+            self._invite_tex = (Texture.from_surface(r, surf), *img.size)
+        glow = deck_pulse(time.monotonic())
+        self._blit(self._invite_tex, w / 2, h / 2, scale=1.0 + 0.08 * glow)
 
     def _draw_corner_indicator(self):
         if self.corner_held_since is None:
@@ -1457,7 +1731,8 @@ class Readalongbox:
             self._rfid_line(),
             last_line,
             f"Controls: {self.controls_status()[:70]}",
-            f"Sound:   {'muted' if self.playback.muted else 'on'}   [m]",
+            f"Sound:   {'muted' if self.playback.muted else 'on'}"
+            f", volume {VOLUME_DB[self.volume_level]:+.0f} dB   [m]",
             f"Window:  {'fullscreen' if self.fullscreen else 'windowed'}   [f]",
             "",
             "[esc] resume      [q] quit",
