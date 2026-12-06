@@ -44,7 +44,8 @@ def test_count_row_layout(end, rows):
 
 def test_every_game_has_a_colour_and_title():
     games = set(smashbox.Smashbox.GAME_STATES)
-    assert set(smashbox.COUNT_TO) < games
+    assert set(smashbox.SEQUENCES) < games
+    assert set(smashbox.SEQUENCE_RESET) == set(smashbox.SEQUENCES)
     assert set(smashbox.Smashbox.MODE_COLORS) == games
     assert set(smashbox.PAPIRUS_TITLES) == games
 
@@ -109,6 +110,27 @@ def test_counting_to_9_is_unchanged(app):
     assert app._banner_text == "COUNTING  ·  9/9"
     type_keys(app, "0")
     assert app._count_pos == 1
+
+
+
+def test_alphabet(app):
+    play(app, "alphabet")
+    assert app.target == ("letter", "A", None)
+    type_keys(app, "b")  # wrong key
+    assert app._count_pos == 1
+    type_keys(app, "abc")  # a lower-case press counts
+    assert app._count_pos == 4 and app.target[1] == "D"
+    type_keys(app, "DEFGHIJKLMNOPQRSTUVWXY")
+    assert app._count_pos == 26 and app.target[1] == "Z"
+    app.draw()  # the 26-letter strip renders
+    type_keys(app, "Z")
+    assert app._count_pos == 27 and app.target[1] == "A"
+    assert app._count_fanfare_bursts  # the row-complete fanfare
+    app.draw()
+    assert app._banner_text == "ALPHABET  ·  26/26"
+    # After Z, A starts the row over and counts as its first letter.
+    type_keys(app, "A")
+    assert app._count_pos == 2 and app.target[1] == "B"
 
 
 def test_game_cycle(app):
