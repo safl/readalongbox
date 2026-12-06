@@ -30,7 +30,7 @@ from __future__ import annotations
 
 # Bumped manually before tagging a release. The image workflow replaces
 # this line with the pushed tag, so tagged images report the tag.
-__version__ = "0.3.1"
+__version__ = "0.3.2"
 
 import sys
 
