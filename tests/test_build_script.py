@@ -432,6 +432,16 @@ def test_papirus_framebuffer_is_accessible_to_video():
     assert 'ATTR{name}=="repaperdrmfb", GROUP="video", MODE="0660"' in rule
 
 
+def test_papirus_card_is_kept_off_xorgs_seat():
+    # On seat0, Xorg takes the panel's DRM card through logind at start,
+    # and the kernel does not draw on the panel while logind holds master.
+    rule = (ROOTFS / "etc/udev/rules.d/70-kiosk-papirus.rules").read_text(encoding="utf-8")
+    line = next(r for r in rule.splitlines() if 'DRIVERS=="repaper"' in r)
+    assert 'SUBSYSTEM=="drm"' in line and 'KERNEL=="card[0-9]*"' in line
+    seat = line.split('ENV{ID_SEAT}="')[1].split('"')[0]
+    assert seat != "seat0" and re.fullmatch(r"seat[A-Za-z0-9_-]+", seat)
+
+
 @pytest.mark.parametrize("name", APP_NAMES)
 def test_papirus_loader_matches_the_app(name):
     app = __import__(name)

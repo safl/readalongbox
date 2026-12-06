@@ -40,12 +40,14 @@ if any(a in ("--version", "-V") for a in sys.argv[1:]):
     sys.exit(0)
 
 import array
+import fcntl
 import bisect
 import math
 import os
 import queue
 import re
 import threading
+import struct
 import time
 import tomllib
 import zlib
@@ -713,6 +715,27 @@ def papirus_frame(states: dict[str, str], book: Book | None, page: int,
     return img.convert("1")
 
 
+# The fb ioctls and fb_var_screeninfo.activate, from <linux/fb.h>.
+FBIOGET_VSCREENINFO = 0x4600
+FBIOPUT_VSCREENINFO = 0x4601
+FB_ACTIVATE_FORCE = 0x80
+FB_VAR_ACTIVATE = 84  # byte offset in fb_var_screeninfo, which is 160 bytes
+FB_VAR_SIZE = 160
+
+
+def framebuffer_flush(f) -> None:
+    """Make the repaper driver draw what was written to its framebuffer.
+    The driver draws on a mode set and not on write(), so this sets the
+    framebuffer's own mode again, forced. Nothing else turns the panel on
+    when the text console is on an HDMI framebuffer."""
+    f.flush()
+    var = bytearray(FB_VAR_SIZE)
+    fcntl.ioctl(f, FBIOGET_VSCREENINFO, var)
+    activate = struct.unpack_from("I", var, FB_VAR_ACTIVATE)[0]
+    struct.pack_into("I", var, FB_VAR_ACTIVATE, activate | FB_ACTIVATE_FORCE)
+    fcntl.ioctl(f, FBIOPUT_VSCREENINFO, var)
+
+
 def framebuffer_bytes(img, stride: int) -> bytes:
     """``img`` as XRGB8888 rows of ``stride`` bytes. The repaper driver
     shows XRGB white as black on the PaPiRus 2.7" panel, so the picture
@@ -802,6 +825,7 @@ class PapirusPanel:
         try:
             with open(self.fb, "wb") as f:
                 f.write(framebuffer_bytes(frame, self.stride))
+                framebuffer_flush(f)
         except OSError as e:
             print(f"[papirus] {self.fb}: {e}", flush=True)
             self.fb = None

@@ -10,7 +10,9 @@ points at the wrong builder would otherwise only show up on the kiosk.
 """
 
 import os
+import pathlib
 import queue
+import struct
 import time
 from pathlib import Path
 
@@ -197,7 +199,7 @@ def mock_pins():
 
 
 @pytest.fixture
-def papirus(tmp_path, mock_pins, fonts):
+def papirus(tmp_path, monkeypatch, mock_pins, fonts):
     """A PapirusPanel on mock pins, with a fake sysfs and a regular file as
     the framebuffer device."""
     graphics, dev = tmp_path / "graphics", tmp_path / "dev"
@@ -209,7 +211,11 @@ def papirus(tmp_path, mock_pins, fonts):
     (fb / "virtual_size").write_text("264,176\n")
     (dev / "fb1").write_bytes(b"")
     presses = queue.Queue()
+    flushes = []
+    monkeypatch.setattr(smashbox, "framebuffer_flush",
+                        lambda f: flushes.append(pathlib.Path(f.name).stat().st_size))
     panel = smashbox.PapirusPanel(presses, graphics, dev)
+    panel.flushes = flushes
     for pin, _x in smashbox.PAPIRUS_BUTTONS.values():
         mock_pins.Device.pin_factory.pin(pin).drive_high()  # the HAT's pull-ups
     panel.presses_seen = presses
@@ -249,3 +255,29 @@ def test_papirus_panel_finds_a_late_display(papirus, tmp_path):
         assert panel.fb == tmp_path / "dev" / "fb1"
     finally:
         panel.close()
+
+
+def test_papirus_panel_flushes_each_frame_it_writes(papirus):
+    # The repaper driver draws on a mode set, not on write().
+    papirus.show('smash', 'space', -10)
+    assert papirus.flushes == [1056 * 176]
+
+
+def test_framebuffer_flush_forces_a_mode_set(monkeypatch, tmp_path):
+    calls = []
+
+    def ioctl(f, request, arg):
+        if request == smashbox.FBIOGET_VSCREENINFO:
+            struct.pack_into("I", arg, 0, 264)
+            struct.pack_into("I", arg, smashbox.FB_VAR_ACTIVATE, 0x4)
+        calls.append((request, bytes(arg)))
+
+    monkeypatch.setattr(smashbox.fcntl, "ioctl", ioctl)
+    with open(tmp_path / "fb", "wb") as f:
+        smashbox.framebuffer_flush(f)
+    assert [request for request, _arg in calls] == [smashbox.FBIOGET_VSCREENINFO,
+                                                     smashbox.FBIOPUT_VSCREENINFO]
+    put = calls[1][1]
+    assert struct.unpack_from("I", put, 0)[0] == 264
+    activate = struct.unpack_from("I", put, smashbox.FB_VAR_ACTIVATE)[0]
+    assert activate == 0x4 | smashbox.FB_ACTIVATE_FORCE

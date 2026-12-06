@@ -5,3 +5,8 @@
 # Let the kiosk user, a member of video, draw on the PaPiRus e-ink panel.
 # The repaper driver's framebuffer is otherwise root's alone.
 SUBSYSTEM=="graphics", KERNEL=="fb[0-9]*", ATTR{name}=="repaperdrmfb", GROUP="video", MODE="0660"
+
+# Put the panel's DRM card on a seat of its own. Xorg probes only its own
+# seat's cards; on seat0 it took this card through logind at start, and
+# while logind held DRM master on it the kernel did not draw on the panel.
+SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="repaper", ENV{ID_SEAT}="seat-papirus"
