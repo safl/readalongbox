@@ -19,8 +19,8 @@ Inside the supervisor panel:
 
 With a PaPiRus e-ink HAT fitted, its buttons cycle the game and the theme
 and turn the volume down and up, and its panel shows the game, theme,
-volume and IP address; see PAPIRUS_BUTTONS. Ctrl+Shift+G and Ctrl+Shift+T
-cycle the game and the theme from the keyboard.
+volume and IP address; see PAPIRUS_BUTTONS. Ctrl+G and Ctrl+T cycle the
+game and the theme from the keyboard.
 """
 
 from __future__ import annotations
@@ -2915,15 +2915,14 @@ class Smashbox:
 
     # ------------------------------------------------------------------ input
 
-    # Ctrl+Shift+<key> → the action, outside the supervisor panel.
+    # Ctrl+<key> → the action, outside the supervisor panel.
     SHORTCUTS = {pygame.K_g: "toggle_game_mode", pygame.K_t: "cycle_theme"}
 
     def _handle_shortcut(self, event) -> bool:
-        """Run the SHORTCUTS action for a Ctrl+Shift chord; return
-        whether the press was one."""
+        """Run the SHORTCUTS action for a Ctrl chord; return whether the
+        press was one."""
         action = self.SHORTCUTS.get(event.key)
-        if action is None or not (event.mod & pygame.KMOD_CTRL
-                                  and event.mod & pygame.KMOD_SHIFT):
+        if action is None or not event.mod & pygame.KMOD_CTRL:
             return False
         getattr(self, action)()
         return True
@@ -2942,7 +2941,7 @@ class Smashbox:
                 self._maybe_pulse()
                 return
 
-            # Grown-up shortcuts, a chord a toddler is unlikely to hit.
+            # Grown-up shortcuts.
             if self._handle_shortcut(event):
                 return
 

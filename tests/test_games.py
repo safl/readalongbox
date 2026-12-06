@@ -208,17 +208,23 @@ def chord(app, key, mod):
         pygame.KEYDOWN, key=key, unicode="", mod=mod, scancode=0))
 
 
-def test_ctrl_shift_shortcuts_cycle_game_and_theme(app):
-    both = pygame.KMOD_LCTRL | pygame.KMOD_LSHIFT
-    chord(app, pygame.K_g, both)
-    assert app.game_state == "counting"
-    theme = app.theme_idx
-    chord(app, pygame.K_t, both)
-    assert app.theme_idx == theme + 1
-    # The chord is not a wrong key in a game, and Ctrl alone does nothing.
-    assert app._target_shake_until == 0.0
+def test_ctrl_shortcuts_cycle_game_and_theme(app):
     chord(app, pygame.K_g, pygame.KMOD_LCTRL)
     assert app.game_state == "counting"
+    theme = app.theme_idx
+    chord(app, pygame.K_t, pygame.KMOD_RCTRL)
+    assert app.theme_idx == theme + 1
+    # The chord is not a wrong key in a game, and a plain g is.
+    assert app._target_shake_until == 0.0
+    chord(app, pygame.K_g, 0)
+    assert app.game_state == "counting" and app._target_shake_until > 0.0
+    # Ctrl held down while g is pressed again and again.
+    for _ in smashbox.Smashbox.GAME_STATES:
+        chord(app, pygame.K_g, pygame.KMOD_LCTRL)
+    assert app.game_state == "counting"
+    for _ in smashbox.THEME_ORDER:
+        chord(app, pygame.K_t, pygame.KMOD_LCTRL)
+    assert app.theme_idx == theme + 1
 
 
 def use_theme(app, name):
