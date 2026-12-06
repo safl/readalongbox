@@ -227,6 +227,27 @@ def test_ctrl_shortcuts_cycle_game_and_theme(app):
     assert app.theme_idx == theme + 1
 
 
+
+def test_number_shortcuts_pick_game_and_theme(app):
+    for n, game in enumerate(smashbox.Smashbox.GAME_STATES, 1):
+        chord(app, getattr(pygame, f"K_{n}"), pygame.KMOD_LCTRL)
+        assert app.game_state == game
+    for n, theme in enumerate(smashbox.THEME_ORDER, 1):
+        chord(app, getattr(pygame, f"K_{n}"), pygame.KMOD_RSHIFT)
+        assert smashbox.THEME_ORDER[app.theme_idx] == theme
+    # Picking the running game starts it over.
+    chord(app, pygame.K_2, pygame.KMOD_LCTRL)
+    type_keys(app, "12")
+    assert app._count_pos == 3
+    chord(app, pygame.K_2, pygame.KMOD_LCTRL)
+    assert app.game_state == "counting" and app._count_pos == 1
+    # A number past the last game or theme is no shortcut.
+    chord(app, pygame.K_9, pygame.KMOD_LCTRL)
+    chord(app, pygame.K_9, pygame.KMOD_LSHIFT)
+    assert app.game_state == "counting"
+    assert smashbox.THEME_ORDER[app.theme_idx] == smashbox.THEME_ORDER[-1]
+
+
 def use_theme(app, name):
     while smashbox.THEME_ORDER[app.theme_idx] != name:
         app.cycle_theme()

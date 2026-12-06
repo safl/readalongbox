@@ -20,7 +20,8 @@ Inside the supervisor panel:
 With a PaPiRus e-ink HAT fitted, its buttons cycle the game and the theme
 and turn the volume down and up, and its panel shows the game, theme,
 volume and IP address; see PAPIRUS_BUTTONS. Ctrl+G and Ctrl+T cycle the
-game and the theme from the keyboard.
+game and the theme from the keyboard, and Ctrl+<n> and Shift+<n> pick the
+n-th game and theme.
 """
 
 from __future__ import annotations
@@ -1954,6 +1955,8 @@ class Shell:
         elif word == "help":
             for keys, what in (("Enter", "run the line"),
                                ("Backspace", "erase a letter"),
+                               ("Ctrl+1..6", "pick a game"),
+                               ("Shift+1..6", "pick a theme"),
                                ("Ctrl+G", "next game"),
                                ("Ctrl+T", "next theme")):
                 self._emit([("text", f" {keys} ", SH_BG, SH_YELLOW),
@@ -2898,7 +2901,10 @@ class Smashbox:
     # ------------------------------------------------------------------ theme
 
     def cycle_theme(self):
-        self.theme_idx = (self.theme_idx + 1) % len(THEME_ORDER)
+        self.set_theme((self.theme_idx + 1) % len(THEME_ORDER))
+
+    def set_theme(self, idx: int):
+        self.theme_idx = idx
         self.theme = THEMES[THEME_ORDER[self.theme_idx]]
         self.cast = THEME_CAST.get(THEME_ORDER[self.theme_idx])
         self.ambient.clear()
@@ -3136,15 +3142,27 @@ class Smashbox:
 
     # Ctrl+<key> → the action, outside the supervisor panel.
     SHORTCUTS = {pygame.K_g: "toggle_game_mode", pygame.K_t: "cycle_theme"}
+    # Number keys → position: Ctrl+1 starts the first game in GAME_STATES,
+    # Shift+1 picks the first theme in THEME_ORDER.
+    NUMBER_KEYS = {getattr(pygame, f"K_{n}"): n for n in range(1, 10)}
 
     def _handle_shortcut(self, event) -> bool:
-        """Run the SHORTCUTS action for a Ctrl chord; return whether the
+        """Run the shortcut for a Ctrl or Shift chord; return whether the
         press was one."""
-        action = self.SHORTCUTS.get(event.key)
-        if action is None or not event.mod & pygame.KMOD_CTRL:
-            return False
-        getattr(self, action)()
-        return True
+        n = self.NUMBER_KEYS.get(event.key)
+        if event.mod & pygame.KMOD_CTRL:
+            if n is not None and n <= len(self.GAME_STATES):
+                self.set_game_mode(self.GAME_STATES[n - 1])
+                return True
+            action = self.SHORTCUTS.get(event.key)
+            if action is not None:
+                getattr(self, action)()
+                return True
+        elif event.mod & pygame.KMOD_SHIFT:
+            if n is not None and n <= len(THEME_ORDER):
+                self.set_theme(n - 1)
+                return True
+        return False
 
     def handle_event(self, event):
         now = time.monotonic()
@@ -3303,7 +3321,11 @@ class Smashbox:
     def toggle_game_mode(self):
         # Cycle through GAME_STATES, back to smash after the last.
         idx = self.GAME_STATES.index(self.game_state)
-        self.game_state = self.GAME_STATES[(idx + 1) % len(self.GAME_STATES)]
+        self.set_game_mode(self.GAME_STATES[(idx + 1) % len(self.GAME_STATES)])
+
+    def set_game_mode(self, game: str):
+        """Start game, from its beginning even when it is running."""
+        self.game_state = game
         self.game_hits = 0
         self.target = None
         self._target_celebrate_until = 0.0
@@ -3924,8 +3946,8 @@ class Smashbox:
         status = [("text", " TYPE ", SH_BG, SH_YELLOW),
                   ("arrow", None, SH_YELLOW, bar_bg),
                   ("text", " ", SH_FG, None)]
-        for key, what in (("Enter", "run"), ("Ctrl+G", "game"),
-                          ("Ctrl+T", "theme")):
+        for key, what in (("Enter", "run"), ("Ctrl+1..6", "game"),
+                          ("Shift+1..6", "theme")):
             status += [("text", f" {key} ", SH_BG, SH_FROST),
                        ("text", f" {what}  ", SH_FG, None)]
         self._shell_spans(surf, status, 0, h - bar + ty)
