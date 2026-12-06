@@ -202,6 +202,40 @@ def test_papirus_presses_reach_the_app(app, monkeypatch):
         "counting", smashbox.THEME_ORDER[app.theme_idx], top - step)
 
 
+
+def use_theme(app, name):
+    while smashbox.THEME_ORDER[app.theme_idx] != name:
+        app.cycle_theme()
+
+
+@pytest.mark.parametrize("theme", sorted(smashbox.THEME_CAST))
+def test_a_theme_cast_plays_whack_a_mole(app, theme):
+    use_theme(app, theme)
+    play(app, "whack-a-mole")
+    mascot = app._mascot()
+    assert mascot in smashbox.THEME_CAST[theme]["mascots"]
+    app.draw()  # the home and the popping mascot render
+    hit = app.target[1]
+    type_keys(app, hit)
+    assert app.game_hits == 1
+    # The hit sends the mascot's clip flying.
+    clip_tex = app.clip_textures[mascot][0]
+    assert any(s.tex is clip_tex for s in app.sprites)
+    app.draw()
+
+
+@pytest.mark.parametrize("theme", sorted(smashbox.THEME_CAST))
+def test_a_theme_cast_fills_the_strip(app, theme):
+    use_theme(app, theme)
+    play(app, "alphabet")
+    type_keys(app, "ABC")
+    app.draw()
+    play(app, "counting")
+    type_keys(app, "123456789")  # through the fanfare
+    app._count_fanfare_bursts[:] = [(0.0, 10, 10)] * 4
+    app.draw()
+
+
 def test_sigterm_ends_the_main_loop(app):
     # SDL turns SIGTERM into a QUIT event, which run() ignores.
     previous = signal.getsignal(signal.SIGTERM)

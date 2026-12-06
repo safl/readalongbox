@@ -52,6 +52,24 @@ def test_clip_builders_draw_something(builder):
     assert surf.get_bounding_rect().width > 0
 
 
+
+def test_theme_casts_name_clips_and_sounds(mixer):
+    clips = range(len(smashbox.CLIPART_BUILDERS))
+    assert set(smashbox.THEME_CAST) <= set(smashbox.THEME_ORDER)
+    for cast in smashbox.THEME_CAST.values():
+        assert cast["mascots"] and set(cast["mascots"]) <= set(clips)
+        assert cast["home"] in clips
+        assert set(cast["fanfare"]) <= set(clips)
+        assert cast["sound"] in smashbox._make_keyed_fallbacks()
+
+
+@pytest.mark.parametrize("shape", sorted(
+    {t["shape"] for t in smashbox.THEMES.values()}))
+def test_every_theme_shape_draws_something(shape):
+    surf = smashbox._make_shape_sprite(shape, (255, 0, 0), 18)
+    assert surf.get_bounding_rect().width > 0
+
+
 def test_key_cycle_keys_exist():
     for key_name, _, _, _ in _table_entries():
         assert hasattr(pygame, key_name), key_name

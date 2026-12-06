@@ -130,8 +130,30 @@ THEMES = {
         "shape": "rect",
         "ambient": "none",
     },
+    # Two themes that also bring characters to the target games; see
+    # THEME_CAST.
+    "pups": {
+        "bg_top": (140, 200, 245),
+        "bg_bottom": (110, 185, 95),
+        "palette": [
+            (230, 60, 50), (255, 200, 40), (60, 140, 230),
+            (255, 140, 40), (255, 255, 255), (150, 90, 50),
+        ],
+        "shape": "bone",
+        "ambient": "none",
+    },
+    "farm": {
+        "bg_top": (175, 215, 245),
+        "bg_bottom": (160, 130, 80),
+        "palette": [
+            (245, 170, 190), (130, 90, 55), (255, 220, 120),
+            (120, 190, 90), (255, 255, 255), (200, 120, 145),
+        ],
+        "shape": "blob",
+        "ambient": "none",
+    },
 }
-THEME_ORDER = ["confetti", "space", "underwater", "bubbles"]
+THEME_ORDER = ["confetti", "space", "underwater", "bubbles", "pups", "farm"]
 
 
 # ---------------------------------------------------------------------------
@@ -988,6 +1010,174 @@ def _clip_xylophone(size):
     return s
 
 
+def _pup(size, fur, ear, muzzle, hat):
+    """A puppy's head, set low in the square so ``hat`` (a function of
+    the surface, size and centre x) fits on top."""
+    s = pygame.Surface((size, size), pygame.SRCALPHA)
+    cx, cy = size / 2, size * 0.58
+    for dx in (-0.40, 0.18):
+        pygame.draw.ellipse(s, ear, pygame.Rect(
+            int(cx + size * dx), int(cy - size * 0.22),
+            int(size * 0.22), int(size * 0.34)))
+    pygame.draw.ellipse(s, fur, pygame.Rect(
+        int(cx - size * 0.32), int(cy - size * 0.27),
+        int(size * 0.64), int(size * 0.55)))
+    pygame.draw.ellipse(s, muzzle, pygame.Rect(
+        int(cx - size * 0.18), int(cy + size * 0.03),
+        int(size * 0.36), int(size * 0.25)))
+    hat(s, size, cx)
+    eye_r = max(2, int(size * 0.045))
+    for dx in (-0.13, 0.13):
+        ex, ey = int(cx + size * dx), int(cy - size * 0.06)
+        pygame.draw.circle(s, (30, 20, 10), (ex, ey), eye_r)
+        pygame.draw.circle(s, (255, 255, 255),
+                           (ex - eye_r // 3, ey - eye_r // 3),
+                           max(1, eye_r // 3))
+    pygame.draw.ellipse(s, (30, 20, 10), pygame.Rect(
+        int(cx - size * 0.06), int(cy + size * 0.06),
+        int(size * 0.12), int(size * 0.08)))
+    pygame.draw.ellipse(s, (240, 100, 130), pygame.Rect(
+        int(cx - size * 0.05), int(cy + size * 0.20),
+        int(size * 0.10), int(size * 0.08)))
+    return s
+
+
+def _hat_fire_helmet(s, size, cx):
+    pygame.draw.ellipse(s, (215, 45, 40), pygame.Rect(
+        int(cx - size * 0.27), int(size * 0.10),
+        int(size * 0.54), int(size * 0.36)))
+    pygame.draw.ellipse(s, (170, 30, 30), pygame.Rect(
+        int(cx - size * 0.38), int(size * 0.29),
+        int(size * 0.76), int(size * 0.11)))
+    pygame.draw.rect(s, (255, 210, 60), pygame.Rect(
+        int(cx - size * 0.25), int(size * 0.24),
+        int(size * 0.50), max(2, int(size * 0.04))))
+
+
+def _hat_hard_hat(s, size, cx):
+    pygame.draw.ellipse(s, (250, 165, 30), pygame.Rect(
+        int(cx - size * 0.26), int(size * 0.11),
+        int(size * 0.52), int(size * 0.34)))
+    pygame.draw.rect(s, (255, 205, 110), pygame.Rect(
+        int(cx - size * 0.03), int(size * 0.11),
+        int(size * 0.06), int(size * 0.20)))
+    pygame.draw.ellipse(s, (215, 130, 20), pygame.Rect(
+        int(cx - size * 0.32), int(size * 0.30),
+        int(size * 0.64), int(size * 0.08)))
+
+
+def _hat_pilot_cap(s, size, cx):
+    pygame.draw.ellipse(s, (130, 85, 50), pygame.Rect(
+        int(cx - size * 0.28), int(size * 0.12),
+        int(size * 0.56), int(size * 0.34)))
+    gy = int(size * 0.30)
+    pygame.draw.line(s, (70, 50, 35), (int(cx - size * 0.28), gy),
+                     (int(cx + size * 0.28), gy), max(2, int(size * 0.03)))
+    for dx in (-0.11, 0.11):
+        gx = int(cx + size * dx)
+        pygame.draw.circle(s, (150, 150, 160), (gx, gy), int(size * 0.08))
+        pygame.draw.circle(s, (170, 220, 250), (gx, gy), int(size * 0.055))
+
+
+def _clip_pup_fire(size):
+    return _pup(size, (180, 130, 80), (110, 70, 30), (225, 185, 130),
+                _hat_fire_helmet)
+
+
+def _clip_pup_builder(size):
+    return _pup(size, (170, 170, 175), (95, 95, 105), (220, 220, 225),
+                _hat_hard_hat)
+
+
+def _clip_pup_pilot(size):
+    return _pup(size, (235, 215, 170), (190, 140, 90), (250, 240, 215),
+                _hat_pilot_cap)
+
+
+def _clip_fire_truck(size):
+    s = pygame.Surface((size, size), pygame.SRCALPHA)
+    red, dark = (215, 45, 40), (150, 30, 30)
+    # Body and cab, the cab on the right.
+    pygame.draw.rect(s, red, pygame.Rect(
+        int(size * 0.06), int(size * 0.45), int(size * 0.62), int(size * 0.25)))
+    pygame.draw.rect(s, red, pygame.Rect(
+        int(size * 0.66), int(size * 0.35), int(size * 0.28), int(size * 0.35)),
+        border_radius=max(2, int(size * 0.04)))
+    pygame.draw.rect(s, (170, 220, 250), pygame.Rect(
+        int(size * 0.74), int(size * 0.40), int(size * 0.15), int(size * 0.12)))
+    # Ladder on the roof.
+    x0, x1, y = int(size * 0.08), int(size * 0.64), int(size * 0.40)
+    rail = max(2, int(size * 0.025))
+    pygame.draw.line(s, (200, 200, 205), (x0, y), (x1, y), rail)
+    pygame.draw.line(s, (200, 200, 205), (x0, y + int(size * 0.04)),
+                     (x1, y + int(size * 0.04)), rail)
+    for i in range(7):
+        x = x0 + (x1 - x0) * i // 6
+        pygame.draw.line(s, (200, 200, 205), (x, y),
+                         (x, y + int(size * 0.04)), rail)
+    # Blue light on the cab.
+    pygame.draw.rect(s, (60, 140, 230), pygame.Rect(
+        int(size * 0.76), int(size * 0.29), int(size * 0.10), int(size * 0.06)))
+    pygame.draw.rect(s, dark, pygame.Rect(
+        int(size * 0.06), int(size * 0.60), int(size * 0.88), int(size * 0.04)))
+    for wx in (0.22, 0.78):
+        c = (int(size * wx), int(size * 0.72))
+        pygame.draw.circle(s, (40, 40, 45), c, int(size * 0.10))
+        pygame.draw.circle(s, (170, 170, 175), c, int(size * 0.04))
+    return s
+
+
+def _clip_doghouse(size):
+    s = pygame.Surface((size, size), pygame.SRCALPHA)
+    cx = size / 2
+    pygame.draw.rect(s, (205, 145, 85), pygame.Rect(
+        int(cx - size * 0.34), int(size * 0.40),
+        int(size * 0.68), int(size * 0.52)))
+    pygame.draw.polygon(s, (175, 60, 50), [
+        (cx - size * 0.46, size * 0.44),
+        (cx, size * 0.08),
+        (cx + size * 0.46, size * 0.44),
+    ])
+    door = pygame.Rect(int(cx - size * 0.16), int(size * 0.54),
+                       int(size * 0.32), int(size * 0.38))
+    pygame.draw.ellipse(s, (70, 40, 25), pygame.Rect(
+        door.x, door.y - door.w // 2, door.w, door.w))
+    pygame.draw.rect(s, (70, 40, 25), door)
+    return s
+
+
+def _clip_muddy_pig(size):
+    s = _clip_pig(size)
+    cx = size / 2
+    mud = (125, 85, 50)
+    for dx, y, w, h in ((0.10, 0.36, 0.11, 0.07), (-0.25, 0.60, 0.10, 0.07),
+                        (0.17, 0.68, 0.08, 0.06)):
+        pygame.draw.ellipse(s, mud, pygame.Rect(
+            int(cx + size * dx), int(size * y), int(size * w), int(size * h)))
+    return s
+
+
+def _clip_piglet(size):
+    s = pygame.Surface((size, size), pygame.SRCALPHA)
+    small = _clip_pig(int(size * 0.72))
+    s.blit(small, ((size - small.get_width()) // 2,
+                   size - small.get_height()))
+    return s
+
+
+def _clip_puddle(size):
+    s = pygame.Surface((size, size), pygame.SRCALPHA)
+    pygame.draw.ellipse(s, (120, 85, 50), pygame.Rect(
+        int(size * 0.04), int(size * 0.58), int(size * 0.92), int(size * 0.30)))
+    pygame.draw.ellipse(s, (150, 110, 70), pygame.Rect(
+        int(size * 0.20), int(size * 0.63), int(size * 0.40), int(size * 0.10)))
+    for x, y, r in ((0.16, 0.50, 0.035), (0.84, 0.48, 0.03),
+                    (0.74, 0.40, 0.022), (0.26, 0.41, 0.02)):
+        pygame.draw.circle(s, (120, 85, 50), (int(size * x), int(size * y)),
+                           max(2, int(size * r)))
+    return s
+
+
 CLIPART_BUILDERS = [
     _clip_sun, _clip_heart, _clip_star, _clip_cloud, _clip_flower,
     _clip_lightning, _clip_balloon, _clip_snowflake, _clip_music_note,
@@ -996,6 +1186,8 @@ CLIPART_BUILDERS = [
     _clip_sheep, _clip_pig,
     _clip_guitar, _clip_piano, _clip_saxophone, _clip_flute,
     _clip_violin, _clip_drums, _clip_percussion, _clip_xylophone,
+    _clip_pup_fire, _clip_pup_builder, _clip_pup_pilot, _clip_fire_truck,
+    _clip_doghouse, _clip_muddy_pig, _clip_piglet, _clip_puddle,
 ]
 # Named indices so the keyed-clip tables read as something other than
 # a sea of magic numbers. Indices match the order in CLIPART_BUILDERS.
@@ -1027,6 +1219,34 @@ CLIP_VIOLIN = 24
 CLIP_DRUMS = 25
 CLIP_PERCUSSION = 26
 CLIP_XYLOPHONE = 27
+CLIP_PUP_FIRE = 28
+CLIP_PUP_BUILDER = 29
+CLIP_PUP_PILOT = 30
+CLIP_FIRE_TRUCK = 31
+CLIP_DOGHOUSE = 32
+CLIP_MUDDY_PIG = 33
+CLIP_PIGLET = 34
+CLIP_PUDDLE = 35
+
+# Themes whose characters take part in the target games: "mascots" fill
+# the sequence games' strip and pop out of "home" in whack-a-mole, a hit
+# plays the keyed sample "sound" in place of the chime, and the
+# row-complete fanfare throws "fanfare" clips.
+THEME_CAST = {
+    "pups": {
+        "mascots": (CLIP_PUP_FIRE, CLIP_PUP_BUILDER, CLIP_PUP_PILOT),
+        "home": CLIP_DOGHOUSE,
+        "sound": "dog",
+        "fanfare": (CLIP_PUP_FIRE, CLIP_PUP_BUILDER, CLIP_PUP_PILOT,
+                    CLIP_FIRE_TRUCK),
+    },
+    "farm": {
+        "mascots": (CLIP_PIG, CLIP_MUDDY_PIG, CLIP_PIGLET),
+        "home": CLIP_PUDDLE,
+        "sound": "pig",
+        "fanfare": (CLIP_PIG, CLIP_MUDDY_PIG, CLIP_PIGLET, CLIP_PUDDLE),
+    },
+}
 
 
 # ---------------------------------------------------------------------------
@@ -1466,6 +1686,20 @@ def _make_shape_sprite(shape: str, color: tuple, size: int) -> "pygame.Surface":
         pygame.draw.circle(s, (20, 20, 30),
                            (int(cx - w / 4), int(cy - h / 8)),
                            max(2, h // 8))
+    elif shape == "bone":
+        r = max(2, size // 3)
+        pygame.draw.rect(s, color, pygame.Rect(
+            int(cx - size * 0.8), int(cy - r * 0.6), int(size * 1.6), int(r * 1.2)))
+        for ex in (-0.8, 0.8):
+            for ey in (-0.5, 0.5):
+                pygame.draw.circle(s, color, (int(cx + size * ex),
+                                              int(cy + r * ey * 1.6)), r)
+    elif shape == "blob":
+        pygame.draw.circle(s, color, (int(cx), int(cy)), int(size * 0.8))
+        pygame.draw.circle(s, color, (int(cx + size * 0.6),
+                                      int(cy - size * 0.3)), int(size * 0.45))
+        pygame.draw.circle(s, color, (int(cx - size * 0.55),
+                                      int(cy + size * 0.35)), int(size * 0.4))
     else:
         pygame.draw.circle(s, color, (int(cx), int(cy)), size)
     # No convert_alpha — Texture.from_surface handles GPU-format conversion
@@ -2197,6 +2431,7 @@ class Smashbox:
         # and spawn_ambient() skip the descriptor + dict lookup. Kept in
         # sync by cycle_theme().
         self.theme = THEMES[THEME_ORDER[self.theme_idx]]
+        self.cast = THEME_CAST.get(THEME_ORDER[self.theme_idx])
         self.bg_tex_cache: dict = {}      # (theme_name) -> Texture
 
         self.particles: list[Particle] = []
@@ -2287,6 +2522,9 @@ class Smashbox:
         self._target_celebrate_until = 0.0
         self._target_next_at = 0.0
         self._target_shake_until = 0.0     # gentle "no" shake on wrong input
+        # When the current target was picked; a theme's mascot pops up
+        # from then, or from the end of the celebration, whichever is later.
+        self._target_picked_at = 0.0
         self.game_hits = 0
         # Counting games' state — the next number to hit. One past the
         # game's sequence is the "row complete, awaiting the reset key"
@@ -2340,6 +2578,8 @@ class Smashbox:
         self.snd_piano: list = []
         self.snd_special: dict = {}
         self.snd_counts: dict = {}
+        # Theme name → the Sound a hit plays in place of the chime.
+        self.snd_theme: dict = {}
         # Per-key round-robin cycle: pygame_key → [(Sound, clip_idx), …].
         # Built below from _KEY_CYCLES_TABLE + the basename → Sound dict.
         self._key_cycles: "dict[int, list[tuple]]" = {}
@@ -2393,6 +2633,12 @@ class Smashbox:
                 if cycle:
                     self._key_cycles[key] = cycle
 
+            self.snd_theme = {
+                name: sounds_by_base[cast["sound"]]
+                for name, cast in THEME_CAST.items()
+                if cast["sound"] in sounds_by_base
+            }
+
             # Count words — keyed by digit, single sound, no cycle.
             count_basenames = [base for _, base in self._COUNT_SAMPLES]
             count_by_base = self._load_samples_by_basename(
@@ -2431,6 +2677,7 @@ class Smashbox:
     def cycle_theme(self):
         self.theme_idx = (self.theme_idx + 1) % len(THEME_ORDER)
         self.theme = THEMES[THEME_ORDER[self.theme_idx]]
+        self.cast = THEME_CAST.get(THEME_ORDER[self.theme_idx])
         self.ambient.clear()
 
     def background_texture(self):
@@ -2829,6 +3076,7 @@ class Smashbox:
 
     def _pick_target(self):
         self._number_typed = ""
+        self._target_picked_at = time.monotonic()
         if self.game_state in SEQUENCES:
             # The sequence in order. Once the row is complete
             # (_count_pos past the end), the target becomes the game's
@@ -2894,11 +3142,16 @@ class Smashbox:
         cx, cy = self.size[0] / 2, self.size[1] / 2
         # Triple-burst celebration around the target.
         char_for_burst = self.target[1]
+        # A themed whack-a-mole hit sends the mascot flying from its home.
+        mascot = (self._mascot() if self.game_state == "whack-a-mole"
+                  else None)
         for dx, dy in ((-1, 0), (1, 0), (0, -1)):
             self.burst(cx + dx * self.size[0] * 0.08,
                        cy + dy * self.size[1] * 0.08,
-                       char_for_burst)
-        self._play(self.snd_special.get("chime"))
+                       char_for_burst, clip_idx=mascot)
+            mascot = None
+        theme_sound = self.snd_theme.get(THEME_ORDER[self.theme_idx])
+        self._play(theme_sound or self.snd_special.get("chime"))
         # Layer the matched key's own sound on top of the chime — hitting
         # the "D" target in whack-a-mole also plays a dog bark, hitting
         # "1" in counting also plays "et" (once voice samples are
@@ -3171,7 +3424,10 @@ class Smashbox:
         while (self._count_fanfare_bursts
                and now >= self._count_fanfare_bursts[0][0]):
             _, bx, by = self._count_fanfare_bursts.pop(0)
-            self.burst(bx, by, None)
+            clip = None
+            if self.cast and random.random() < 0.5:
+                clip = random.choice(self.cast["fanfare"])
+            self.burst(bx, by, None, clip_idx=clip)
         while (self._count_fanfare_sounds
                and now >= self._count_fanfare_sounds[0][0]):
             _, snd = self._count_fanfare_sounds.pop(0)
@@ -3201,16 +3457,51 @@ class Smashbox:
         self._target_text_tex = Texture.from_surface(self.renderer, surf)
         self._target_text_size = surf.get_size()
 
+    def _mascot(self) -> int | None:
+        """The clip of the theme character for the current whack-a-mole
+        target, or None when the theme has no characters."""
+        if not self.cast:
+            return None
+        mascots = self.cast["mascots"]
+        return mascots[self.game_hits % len(mascots)]
+
+    # Seconds a mascot takes to pop up out of its home.
+    MASCOT_POP_SECS = 0.35
+
+    def _draw_mascot_home(self, now: float) -> None:
+        """Whack-a-mole with a cast: the home (doghouse, puddle) below the
+        target, and the mascot popping up in front of it with an
+        overshoot once the target shows."""
+        w, h = self.size
+        hx, hy, hs = w // 2, int(h * 0.78), int(h * 0.34)
+        tex, _w, _h = self.clip_textures[self.cast["home"]]
+        tex.draw(dstrect=(hx - hs // 2, hy - hs // 2, hs, hs))
+        if now < self._target_celebrate_until:
+            return
+        shown = max(self._target_celebrate_until, self._target_picked_at)
+        t = min(1.0, (now - shown) / self.MASCOT_POP_SECS)
+        # Ease-out-back: grows past full size, then settles.
+        scale = 1 + 2.7 * (t - 1) ** 3 + 1.7 * (t - 1) ** 2
+        ms = int(h * 0.26 * scale)
+        if ms <= 0:
+            return
+        tex, _w, _h = self.clip_textures[self._mascot()]
+        my = int(h * 0.80)
+        tex.draw(dstrect=(hx - ms // 2, my - ms // 2, ms, ms))
+
     def _draw_target(self):
         if self.target is None:
             return
+        now = time.monotonic()
+        cx, cy = self.size[0] // 2, self.size[1] // 2
+        if self.cast and self.game_state == "whack-a-mole":
+            self._draw_mascot_home(now)
+            cy = int(self.size[1] * 0.38)
         # Hide the letter briefly so the celebration burst owns the
         # screen; the next target lands a few hundred ms later.
-        now = time.monotonic()
         if now < self._target_celebrate_until:
             return
         pulse = 1.0 + 0.05 * math.sin(now * 2.8)
-        cx, cy = self.size[0] // 2, self.size[1] // 2
         # Wrong-input "no" shake: ~9.5 Hz horizontal wobble (sin(now·60),
         # i.e. 60 rad/s), amplitude decays linearly to zero over the
         # 0.30s shake window. Capped at 2% of screen width — a head-
@@ -3251,24 +3542,29 @@ class Smashbox:
         w, h = self.size
         all_hit = self._count_pos > end
         now = time.monotonic()
+        # With a cast, each item hit is replaced on the strip by one of
+        # its characters.
+        mascots = self.cast["mascots"] if self.cast else ()
+        mascot_size = int(font.get_height() * 1.3)
         for n, cx, cy in count_row_layout(end, w, h):
             hit = all_hit or n < self._count_pos
-            key = (self.game_state, n, hit)
-            entry = self._count_row_textures.get(key)
-            if entry is None:
-                color = self._COUNT_ROW_GREEN if hit else self._COUNT_ROW_GRAY
-                surf = font.render(seq[n - 1], True, color)
-                entry = (Texture.from_surface(self.renderer, surf),
-                         surf.get_width(), surf.get_height())
-                self._count_row_textures[key] = entry
-            tex, tw, th = entry
-            if all_hit:
-                # Per-number phase offset so the strip "ripples" rather
-                # than all pulsing in unison.
-                pulse = 1.0 + 0.10 * math.sin(now * 6.0 + n * 0.7)
-                dw, dh = int(tw * pulse), int(th * pulse)
+            # Per-item phase offset so the strip "ripples" rather than
+            # all pulsing in unison.
+            pulse = 1.0 + 0.10 * math.sin(now * 6.0 + n * 0.7) if all_hit else 1.0
+            if hit and mascots:
+                tex, _w, _h = self.clip_textures[mascots[(n - 1) % len(mascots)]]
+                tw = th = mascot_size
             else:
-                dw, dh = tw, th
+                key = (self.game_state, n, hit)
+                entry = self._count_row_textures.get(key)
+                if entry is None:
+                    color = self._COUNT_ROW_GREEN if hit else self._COUNT_ROW_GRAY
+                    surf = font.render(seq[n - 1], True, color)
+                    entry = (Texture.from_surface(self.renderer, surf),
+                             surf.get_width(), surf.get_height())
+                    self._count_row_textures[key] = entry
+                tex, tw, th = entry
+            dw, dh = int(tw * pulse), int(th * pulse)
             tex.draw(dstrect=(cx - dw // 2, cy - dh // 2, dw, dh))
 
     # Per-mode colours used by the frame border (and the text pill
