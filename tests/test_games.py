@@ -243,6 +243,27 @@ def test_a_theme_cast_plays_whack_a_mole(app, theme):
 
 
 @pytest.mark.parametrize("theme", sorted(smashbox.THEME_CAST))
+def test_a_faded_sprite_does_not_hide_the_cast(app, theme):
+    # A flying sprite fades out by lowering the alpha of the clip's
+    # texture, which the home, the mascot and the strip draw too.
+    use_theme(app, theme)
+    play(app, "whack-a-mole")
+    cast = smashbox.THEME_CAST[theme]
+    textures = [app.clip_textures[c][0] for c in (*cast["mascots"], cast["home"])]
+    for tex in textures:
+        tex.alpha = 0
+    app.draw()
+    assert app.clip_textures[app._mascot()][0].alpha == 255
+    assert app.clip_textures[cast["home"]][0].alpha == 255
+    play(app, "alphabet")
+    type_keys(app, "A")
+    for tex in textures:
+        tex.alpha = 0
+    app.draw()
+    assert app.clip_textures[cast["mascots"][0]][0].alpha == 255
+
+
+@pytest.mark.parametrize("theme", sorted(smashbox.THEME_CAST))
 def test_a_theme_cast_fills_the_strip(app, theme):
     use_theme(app, theme)
     play(app, "alphabet")

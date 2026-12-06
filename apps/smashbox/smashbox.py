@@ -3493,6 +3493,9 @@ class Smashbox:
         w, h = self.size
         hx, hy, hs = w // 2, int(h * 0.78), int(h * 0.34)
         tex, _w, _h = self.clip_textures[self.cast["home"]]
+        # A FloatingSprite of the same clip leaves its fade on the
+        # shared texture's alpha.
+        tex.alpha = 255
         tex.draw(dstrect=(hx - hs // 2, hy - hs // 2, hs, hs))
         if now < self._target_celebrate_until:
             return
@@ -3504,6 +3507,7 @@ class Smashbox:
         if ms <= 0:
             return
         tex, _w, _h = self.clip_textures[self._mascot()]
+        tex.alpha = 255
         my = int(h * 0.80)
         tex.draw(dstrect=(hx - ms // 2, my - ms // 2, ms, ms))
 
@@ -3571,6 +3575,7 @@ class Smashbox:
             pulse = 1.0 + 0.10 * math.sin(now * 6.0 + n * 0.7) if all_hit else 1.0
             if hit and mascots:
                 tex, _w, _h = self.clip_textures[mascots[(n - 1) % len(mascots)]]
+                tex.alpha = 255  # undo a faded FloatingSprite of the clip
                 tw = th = mascot_size
             else:
                 key = (self.game_state, n, hit)
