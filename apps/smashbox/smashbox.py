@@ -52,6 +52,7 @@ import signal
 import socket
 import subprocess
 import struct
+import threading
 import time
 from pathlib import Path
 
@@ -2184,7 +2185,10 @@ class PapirusPanel:
     gpiozero's threads and are queued for the main loop. The panel is the
     framebuffer of the kernel's repaper driver, which kiosk-papirus.service
     loads at boot; one that appears after start is found within
-    RETRY_SECONDS."""
+    RETRY_SECONDS. show() renders a frame on the caller's thread and a
+    writer thread puts it on the panel, because the driver's refresh takes
+    1.4 to 1.9 s on a Pi 4 and would stall the game for that long; a frame
+    that arrives during a refresh replaces any still waiting."""
 
     RETRY_SECONDS = 5.0
 
@@ -2201,6 +2205,16 @@ class PapirusPanel:
         self._tried_at = 0.0
         self._ip, self._ip_at = "", -IP_SECONDS
         self.buttons_status = "ok"
+        # The frame waiting for the writer thread, as (device, bytes).
+        self._frame: tuple | None = None
+        self._frame_lock = threading.Lock()
+        self._wake = threading.Event()
+        self._idle = threading.Event()
+        self._idle.set()
+        self._closing = False
+        self._writer = threading.Thread(target=self._write_frames,
+                                        name="papirus", daemon=True)
+        self._writer.start()
         try:
             for name, (pin, _x) in PAPIRUS_BUTTONS.items():
                 # The HAT pulls the button lines up and a press pulls them
@@ -2249,15 +2263,37 @@ class PapirusPanel:
         if want == self._shown:
             return
         frame = papirus_frame(game_state, theme, volume_db, self._ip, self.size)
-        try:
-            with open(self.fb, "wb") as f:
-                f.write(framebuffer_bytes(frame, self.stride))
-                framebuffer_flush(f)
-        except OSError as e:
-            print(f"[papirus] {self.fb}: {e}", flush=True)
-            self.fb = None
-            return
+        with self._frame_lock:
+            self._frame = (self.fb, framebuffer_bytes(frame, self.stride))
+            self._idle.clear()
+        self._wake.set()
         self._shown = want
+
+    def _write_frames(self):
+        while True:
+            self._wake.wait()
+            self._wake.clear()
+            if self._closing:
+                return
+            with self._frame_lock:
+                job, self._frame = self._frame, None
+            if job is not None:
+                fb, data = job
+                try:
+                    with open(fb, "wb") as f:
+                        f.write(data)
+                        framebuffer_flush(f)
+                except OSError as e:
+                    print(f"[papirus] {fb}: {e}", flush=True)
+                    if self.fb == fb:
+                        self.fb, self._shown = None, None
+            with self._frame_lock:
+                if self._frame is None:
+                    self._idle.set()
+
+    def wait_idle(self, timeout: float = 5.0) -> bool:
+        """Wait until the writer has put the last frame on the panel."""
+        return self._idle.wait(timeout)
 
     def _close_buttons(self):
         for button in self._buttons:
@@ -2265,7 +2301,12 @@ class PapirusPanel:
         self._buttons.clear()
 
     def close(self):
-        # The e-ink panel keeps its picture without power.
+        # The e-ink panel keeps its picture without power, so let the
+        # last frame land first.
+        self.wait_idle(3.0)
+        self._closing = True
+        self._wake.set()
+        self._writer.join(timeout=1.0)
         self._close_buttons()
 
 

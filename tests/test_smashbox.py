@@ -13,6 +13,7 @@ import os
 import pathlib
 import queue
 import struct
+import threading
 import time
 from pathlib import Path
 
@@ -255,11 +256,14 @@ def test_papirus_panel_queues_presses_and_draws_changes(papirus, mock_pins):
     assert papirus.presses_seen.get_nowait() == "vol-"
     assert papirus.presses_seen.empty()
     papirus.show("smash", "space", -10)
+    assert papirus.wait_idle()
     assert papirus.fb_file.stat().st_size == 1056 * 176
     papirus.fb_file.write_bytes(b"")
     papirus.show("smash", "space", -10)
+    assert papirus.wait_idle()
     assert papirus.fb_file.stat().st_size == 0  # unchanged, not redrawn
     papirus.show("smash", "space", -13)
+    assert papirus.wait_idle()
     assert papirus.fb_file.stat().st_size == 1056 * 176
 
 
@@ -281,7 +285,29 @@ def test_papirus_panel_finds_a_late_display(papirus, tmp_path):
 def test_papirus_panel_flushes_each_frame_it_writes(papirus):
     # The repaper driver draws on a mode set, not on write().
     papirus.show('smash', 'space', -10)
+    assert papirus.wait_idle()
     assert papirus.flushes == [1056 * 176]
+
+
+def test_papirus_panel_refreshes_without_holding_up_the_game(papirus, monkeypatch):
+    # The driver's refresh takes 1.4 to 1.9 s on a Pi 4.
+    release = threading.Event()
+    flushed = []
+
+    def slow_flush(f):
+        flushed.append(time.monotonic())
+        release.wait(5.0)
+
+    monkeypatch.setattr(smashbox, "framebuffer_flush", slow_flush)
+    t0 = time.monotonic()
+    for volume_db in (-10, -13, -16, -19):
+        papirus.show("smash", "space", volume_db)
+    assert time.monotonic() - t0 < 1.0
+    assert not papirus.wait_idle(0.2)
+    release.set()
+    assert papirus.wait_idle()
+    # The first frame, then only the newest of those that waited.
+    assert len(flushed) == 2
 
 
 def test_framebuffer_flush_forces_a_mode_set(monkeypatch, tmp_path):
