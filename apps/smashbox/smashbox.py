@@ -43,6 +43,7 @@ if any(a in ("--version", "-V") for a in sys.argv[1:]):
     sys.exit(0)
 
 import fcntl
+import itertools
 import math
 import os
 import queue
@@ -99,7 +100,7 @@ THEMES = {
             (255, 245, 200), (255, 200, 120), (180, 200, 255),
             (255, 120, 200), (160, 255, 240), (255, 255, 255),
         ],
-        "shape": "star",
+        "shapes": ("star",),
         "ambient": "stars",
     },
     "underwater": {
@@ -109,18 +110,8 @@ THEMES = {
             (255, 200, 80), (255, 130, 100), (140, 230, 255),
             (180, 255, 200), (255, 180, 220), (90, 200, 230),
         ],
-        "shape": "fish",
-        "ambient": "wavy",
-    },
-    "bubbles": {
-        "bg_top": (255, 220, 240),
-        "bg_bottom": (180, 220, 255),
-        "palette": [
-            (255, 120, 180), (130, 200, 255), (180, 255, 200),
-            (255, 220, 120), (200, 160, 255), (255, 180, 200),
-        ],
-        "shape": "bubble",
-        "ambient": "bubbles",
+        "shapes": ("fish", "bubble"),
+        "ambient": "sea",
     },
     "confetti": {
         "bg_top": (20, 20, 30),
@@ -129,7 +120,7 @@ THEMES = {
             (255, 80, 110), (255, 200, 60), (90, 220, 130),
             (90, 180, 255), (220, 120, 255), (255, 255, 255),
         ],
-        "shape": "rect",
+        "shapes": ("rect",),
         "ambient": "none",
     },
     # Two themes that also bring characters to the target games; see
@@ -141,7 +132,7 @@ THEMES = {
             (230, 60, 50), (255, 200, 40), (60, 140, 230),
             (255, 140, 40), (255, 255, 255), (150, 90, 50),
         ],
-        "shape": "bone",
+        "shapes": ("bone",),
         "ambient": "none",
     },
     "farm": {
@@ -151,11 +142,14 @@ THEMES = {
             (245, 170, 190), (130, 90, 55), (255, 220, 120),
             (120, 190, 90), (255, 255, 255), (200, 120, 145),
         ],
-        "shape": "blob",
+        "shapes": ("blob",),
         "ambient": "none",
     },
 }
-THEME_ORDER = ["confetti", "space", "underwater", "bubbles", "pups", "farm"]
+THEME_ORDER = ["confetti", "space", "underwater", "pups", "farm"]
+# The particle shapes each ambient style spawns; "sea" mixes swimming fish
+# and rising bubbles.
+AMBIENT_SHAPES = {"none": (), "stars": ("star",), "sea": ("fish", "bubble")}
 
 
 # ---------------------------------------------------------------------------
@@ -1898,6 +1892,9 @@ def span_cells(span: tuple) -> int:
 
 
 SHELL_PROMPT_CELLS = sum(span_cells(sp) for sp in SHELL_PROMPT)
+# The number of games, for the shell's help; tests/test_games.py checks it
+# against Smashbox.GAME_STATES, which is defined further down.
+SHELL_GAMES = 6
 
 
 class Shell:
@@ -1955,8 +1952,8 @@ class Shell:
         elif word == "help":
             for keys, what in (("Enter", "run the line"),
                                ("Backspace", "erase a letter"),
-                               ("Ctrl+1..6", "pick a game"),
-                               ("Shift+1..6", "pick a theme"),
+                               (f"Ctrl+1..{SHELL_GAMES}", "pick a game"),
+                               (f"Shift+1..{len(THEME_ORDER)}", "pick a theme"),
                                ("Ctrl+G", "next game"),
                                ("Ctrl+T", "next theme")):
                 self._emit([("text", f" {keys} ", SH_BG, SH_YELLOW),
@@ -2655,8 +2652,9 @@ class Smashbox:
         self.shape_textures: dict = {}
         prewarm_t0 = time.perf_counter()
         for theme in THEMES.values():
-            shape = theme["shape"]
-            for color in theme["palette"]:
+            for shape, color in itertools.product(
+                    {*theme["shapes"], *AMBIENT_SHAPES[theme["ambient"]]},
+                    theme["palette"]):
                 for bucket in _SIZE_BUCKETS:
                     surf = _make_shape_sprite(shape, color, bucket)
                     tex = Texture.from_surface(self.renderer, surf)
@@ -2971,7 +2969,7 @@ class Smashbox:
         No random clip-art is ever drawn — every visual is intentional."""
         theme = self.theme
         palette = theme["palette"]
-        shape = theme["shape"]
+        shapes = theme["shapes"]
         n = random.randint(4, 8)
         for _ in range(n):
             # Use a distinct name so we don't shadow the `angle`
@@ -2987,7 +2985,7 @@ class Smashbox:
             life = random.uniform(0.6, 1.2)
             self.particles.append(Particle(
                 x, y, math.cos(theta) * speed, math.sin(theta) * speed,
-                life, color, size, shape,
+                life, color, size, random.choice(shapes),
             ))
         if char:
             color = random.choice(palette)
@@ -3031,18 +3029,16 @@ class Smashbox:
         target = 15 if kind == "stars" else 10
         while len(self.ambient) < target:
             x = random.uniform(0, self.size[0])
-            if kind == "bubbles":
+            shape = random.choice(AMBIENT_SHAPES[kind])
+            if shape == "bubble":     # rising from the bottom
                 y = self.size[1] + 10
                 vy = random.uniform(-60, -30)
-                shape = "bubble"
-            elif kind == "wavy":
+            elif shape == "fish":     # swimming
                 y = random.uniform(0, self.size[1])
                 vy = random.uniform(-15, 15)
-                shape = "fish"
             else:  # stars
                 y = random.uniform(0, self.size[1])
                 vy = random.uniform(-5, 5)
-                shape = "star"
             color = random.choice(self.theme["palette"])
             life = random.uniform(6, 14)
             size = random.randint(4, 12)
@@ -3946,8 +3942,9 @@ class Smashbox:
         status = [("text", " TYPE ", SH_BG, SH_YELLOW),
                   ("arrow", None, SH_YELLOW, bar_bg),
                   ("text", " ", SH_FG, None)]
-        for key, what in (("Enter", "run"), ("Ctrl+1..6", "game"),
-                          ("Shift+1..6", "theme")):
+        for key, what in (("Enter", "run"),
+                          (f"Ctrl+1..{len(self.GAME_STATES)}", "game"),
+                          (f"Shift+1..{len(THEME_ORDER)}", "theme")):
             status += [("text", f" {key} ", SH_BG, SH_FROST),
                        ("text", f" {what}  ", SH_FG, None)]
         self._shell_spans(surf, status, 0, h - bar + ty)

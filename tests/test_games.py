@@ -353,6 +353,19 @@ def test_shell_lines_fit_the_terminal(cols):
             assert sum(smashbox.span_cells(sp) for sp in spans) <= cols
 
 
+def test_shell_help_counts_the_games():
+    assert smashbox.SHELL_GAMES == len(smashbox.Smashbox.GAME_STATES)
+
+
+def test_every_theme_draws_its_ambient(app):
+    for _ in smashbox.THEME_ORDER:
+        app.cycle_theme()
+        app.spawn_ambient(0.1)
+        for _ in range(20):
+            app.burst(100, 100, "A")
+        app.draw()  # a shape missing from the cache raises KeyError
+
+
 def test_shell_commands():
     sh = smashbox.Shell(cols=60)
     sh.run("whoami", 0.0)

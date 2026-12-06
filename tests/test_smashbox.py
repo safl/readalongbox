@@ -66,7 +66,8 @@ def test_theme_casts_name_clips_and_sounds(mixer):
 
 
 @pytest.mark.parametrize("shape", sorted(
-    {t["shape"] for t in smashbox.THEMES.values()}))
+    {shape for t in smashbox.THEMES.values()
+     for shape in (*t["shapes"], *smashbox.AMBIENT_SHAPES[t["ambient"]])}))
 def test_every_theme_shape_draws_something(shape):
     surf = smashbox._make_shape_sprite(shape, (255, 0, 0), 18)
     assert surf.get_bounding_rect().width > 0
