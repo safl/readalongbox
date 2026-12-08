@@ -10,8 +10,10 @@ so one copy of it, cut from the recording with ``chime``, finds the rest:
 ``book`` correlates its spectrogram against the whole recording, writes the
 onset of each match as a page turn, transcodes the audio to Ogg Vorbis,
 scales any page scans to 1080 lines, and checks the result loads.
-``audiobook`` writes a tape without chimes as an audiobook, its sides
-joined into one recording in the order given.
+``audiobook`` writes a tape without chimes as an audiobook: its sides,
+one recording or several in the order given, joined into one, with the
+stretches where the player was stopped cut out. Both bring the recording
+to one loudness, see encode().
 
     readalongbox_import.py chime side-a.wav 41.2 42.4 chime.wav
     readalongbox_import.py turns side-a.wav chime.wav
@@ -30,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -128,6 +131,119 @@ def ffmpeg(*args: str):
     subprocess.run(["ffmpeg", "-v", "error", "-y", *args], check=True)
 
 
+# Every book is brought to one loudness, so the child does not have to
+# reach for the volume keys between books.
+LOUDNESS = "I=-18:TP=-1.5:LRA=11"
+# A stopped player reads about -95 dB on the UCA222, the leader tape about
+# -80 dB, and a playing tape -40 dB or more. A pre-recorded tape can be as
+# quiet as a stopped player between two songs, so only STOPPED_SECS or more
+# without sound counts as a stop: the leader tape, turning the tape over,
+# the end. Sound adding up to less than CLICK_SECS between two stops is the
+# player's buttons, and counts as part of the stop.
+STOPPED_DB = -70.0
+STOPPED_SECS = 5.0
+CLICK_SECS = 2.0
+LEVEL_RATE = 8000
+LEVEL_SECS = 0.1
+
+
+def find_stops(sound: np.ndarray, step: float = LEVEL_SECS) -> list[tuple[float, float]]:
+    """Where the player was stopped, in seconds, from ``sound``: one bool per
+    ``step`` seconds, true where the level is above STOPPED_DB. A stop that
+    lasts to the end of the recording ends at infinity."""
+    n = len(sound)
+    edges = np.flatnonzero(np.diff(np.r_[1, sound.astype(np.int8), 1]))
+    quiet = [(a, b) for a, b in zip(edges[::2], edges[1::2], strict=True)
+             if b - a >= STOPPED_SECS / step]
+    merged: list[list[int]] = []
+    for a, b in quiet:
+        # Merge with the stop before when only clicks lie between, and with
+        # the start of the recording.
+        before = merged[-1][1] if merged else 0
+        if sound[before:a].sum() < CLICK_SECS / step:
+            if merged:
+                merged[-1][1] = b
+            else:
+                merged.append([0, b])
+        else:
+            merged.append([a, b])
+    if merged and sound[merged[-1][1]:].sum() < CLICK_SECS / step:
+        merged[-1][1] = n
+    return [(float(a * step), float(b * step) if b < n else math.inf) for a, b in merged]
+
+
+def kept_spans(stops: list[tuple[float, float]], gap: float = 1.0) -> list[tuple[float, float]]:
+    """The spans of a recording to keep, given where the player was
+    stopped: none of a stop at either end, ``gap`` seconds of one between
+    two sides. The last stop may end at infinity, when the recording
+    ends while it lasts."""
+    spans, pos = [], 0.0
+    for start, end in stops:
+        if start > pos:
+            spans.append((pos, start + (gap if math.isfinite(end) else 0.0)))
+        pos = end
+    if math.isfinite(pos):
+        spans.append((pos, math.inf))
+    return spans
+
+
+def sound_levels(inputs: list[str], graph: str) -> np.ndarray:
+    """One bool per LEVEL_SECS of the joined recording: whether its level
+    is above STOPPED_DB."""
+    raw = subprocess.run(
+        ["ffmpeg", "-v", "error", *inputs, "-filter_complex",
+         f"{graph},aresample={LEVEL_RATE}[out]", "-map", "[out]", "-f", "s16le", "-"],
+        check=True, capture_output=True).stdout
+    step = int(LEVEL_RATE * LEVEL_SECS)
+    x = np.frombuffer(raw, dtype="<i2")
+    frames = x[:len(x) // step * step].reshape(-1, step).astype(np.float32) / 32768.0
+    rms = np.sqrt(np.mean(frames * frames, axis=1))
+    return rms > 10 ** (STOPPED_DB / 20)
+
+
+def encode(sources: list[Path], out: Path, cut_stops: bool = False):
+    """Join ``sources`` into one mono Ogg Vorbis file at LOUDNESS, with
+    rumble below 40 Hz removed. ``cut_stops`` removes where the player was
+    stopped, at either end and where the tape was turned over, leaving one
+    second of silence between the sides; it would move a read-along book's
+    page turns, so only audiobooks use it.
+
+    loudnorm runs twice: the first pass measures, and the second applies
+    one gain to the whole recording, so the quiet and loud passages of a
+    tape keep their difference."""
+    inputs = [a for path in sources for a in ("-i", str(path))]
+    # concat needs its inputs in one format, and tape sides may have been
+    # digitized apart.
+    n = len(sources)
+    graph = "".join(f"[{i}:a]aresample=44100,aformat=channel_layouts=mono[s{i}];"
+                    for i in range(n))
+    graph += "".join(f"[s{i}]" for i in range(n)) + f"concat=n={n}:v=0:a=1,highpass=f=40"
+    spans = kept_spans(find_stops(sound_levels(inputs, graph))) if cut_stops else []
+    if spans:
+        # aselect dropped no audio frames in ffmpeg 8.0.1, so each span is
+        # cut out with atrim.
+        k = len(spans)
+        graph += f",asplit={k}" + "".join(f"[c{i}]" for i in range(k)) + ";"
+        for i, (a, b) in enumerate(spans):
+            end = f":end={b:.3f}" if math.isfinite(b) else ""
+            graph += f"[c{i}]atrim=start={a:.3f}{end},asetpts=PTS-STARTPTS[d{i}];"
+        graph += "".join(f"[d{i}]" for i in range(k)) + f"concat=n={k}:v=0:a=1"
+    measured = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-nostats", *inputs, "-filter_complex",
+         f"{graph},loudnorm={LOUDNESS}:print_format=json[out]", "-map", "[out]",
+         "-f", "null", "-"], check=True, capture_output=True, text=True).stderr
+    m = json.loads(re.findall(r"\{[^{}]*\}", measured)[-1])
+    if m["input_i"] in ("-inf", "inf"):  # silence: there is nothing to normalize
+        norm = ""
+    else:
+        norm = (f",loudnorm={LOUDNESS}:linear=true:measured_I={m['input_i']}"
+                f":measured_TP={m['input_tp']}:measured_LRA={m['input_lra']}"
+                f":measured_thresh={m['input_thresh']}:offset={m['target_offset']}")
+    # loudnorm resamples to 192 kHz internally and outputs at that rate.
+    ffmpeg(*inputs, "-filter_complex", f"{graph}{norm},aresample=44100[out]",
+           "-map", "[out]", "-c:a", "libvorbis", "-q:a", "4", str(out))
+
+
 def toml_value(value) -> str:
     """TOML for the values book.toml holds. JSON string escapes are valid
     TOML basic-string escapes."""
@@ -186,8 +302,7 @@ def cmd_book(args) -> int:
 
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
-    ffmpeg("-i", str(args.audio), "-ac", "1", "-ar", "44100",
-           "-c:a", "libvorbis", "-q:a", "4", str(out / "audio.ogg"))
+    encode([args.audio], out / "audio.ogg")
     book: dict = {"title": args.title, "audio": "audio.ogg", "turns": turns}
     scale = ["-vf", "scale=-2:'min(1080,ih)'", "-q:v", "3"]
     if args.cover:
@@ -218,15 +333,7 @@ def duration(path: Path) -> float:
 def cmd_audiobook(args) -> int:
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
-    inputs = [a for path in args.audio for a in ("-i", str(path))]
-    # Each side is resampled to mono 44.1 kHz first, since concat needs its
-    # inputs in one format and tape sides may have been digitized apart.
-    n = len(args.audio)
-    graph = "".join(f"[{i}:a]aresample=44100,aformat=channel_layouts=mono[s{i}];"
-                    for i in range(n))
-    graph += "".join(f"[s{i}]" for i in range(n)) + f"concat=n={n}:v=0:a=1[out]"
-    ffmpeg(*inputs, "-filter_complex", graph, "-map", "[out]",
-           "-c:a", "libvorbis", "-q:a", "4", str(out / "audio.ogg"))
+    encode(args.audio, out / "audio.ogg", cut_stops=True)
     book: dict = {"title": args.title, "audio": "audio.ogg",
                   "duration": duration(out / "audio.ogg")}
     if args.cover:
@@ -239,8 +346,9 @@ def cmd_audiobook(args) -> int:
 
     loaded = readalongbox.load_book(out)
     minutes, seconds = divmod(round(loaded.duration), 60)
+    n = len(args.audio)
     print(f"{out}: {loaded.title!r}, audiobook of {minutes}:{seconds:02d} "
-          f"from {n} side{'s' if n > 1 else ''}")
+          f"from {n} recording{'s' if n > 1 else ''}")
     return 0
 
 

@@ -7,7 +7,10 @@ tools/readalongbox_import.py, on the synthetic recordings from
 tools/make_demo_book.py."""
 
 import importlib.util
+import math
+import re
 import shutil
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -108,19 +111,89 @@ def test_book_refuses_page_count_mismatch(tmp_path):
     assert not (tmp_path / "out").exists()
 
 
+def loudness(path: Path) -> float:
+    """Integrated loudness in LUFS, as ffmpeg's ebur128 measures it."""
+    err = subprocess.run(["ffmpeg", "-hide_banner", "-nostats", "-i", str(path),
+                          "-af", "ebur128", "-f", "null", "-"],
+                         check=True, capture_output=True, text=True).stderr
+    return float(re.findall(r"I:\s+(-?[\d.]+) LUFS", err)[-1])
+
+
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
-def test_audiobook_joins_the_sides(tmp_path):
-    sides = []
-    for name, seconds in (("side-a.wav", 3.0), ("side-b.wav", 2.0)):
-        demo.write_wav(tmp_path / name,
-                       demo.synth_recording(22050, turns=(), seconds=seconds), 22050)
-        sides.append(tmp_path / name)
+def test_audiobook_joins_the_sides_and_cuts_the_stops(tmp_path):
+    sr = 22050
+    stopped = lambda seconds: np.zeros(int(seconds * sr), dtype=np.float32)  # noqa: E731
+    song = lambda seconds, seed: demo.synth_recording(  # noqa: E731
+        sr, turns=(), seconds=seconds, seed=seed)
+    # Side A has a pause of 2 s between two songs, as quiet as a stopped player.
+    side_a = np.concatenate([song(1.0, 1), stopped(2), song(2.0, 3)])
+    side_b = 0.2 * song(2.0, 2)
+    # One recording of the whole tape: the player stopped before side A,
+    # while the tape was turned over, and after side B.
+    demo.write_wav(tmp_path / "tape.wav",
+                   np.concatenate([stopped(6), side_a, stopped(8), side_b, stopped(6)]), sr)
     out = tmp_path / "books" / "tape"
-    args = ["audiobook", "--title", "Tape", "--tag", "0C"]
-    for side in sides:
-        args += ["--audio", str(side)]
-    assert imp.main([*args, "--out", str(out)]) == 0
+    assert imp.main(["audiobook", "--title", "Tape", "--tag", "0C",
+                     "--audio", str(tmp_path / "tape.wav"), "--out", str(out)]) == 0
     book = readalongbox.load_book(out)
-    assert book.audiobook
-    assert book.duration == pytest.approx(5.0, abs=0.1)
-    assert book.tags == ("0C",)
+    assert book.audiobook and book.tags == ("0C",)
+    # Side A's 5 s and side B's 2 s, with a second of silence between them.
+    assert book.duration == pytest.approx(8.0, abs=0.1)
+    assert loudness(book.audio) == pytest.approx(-18.0, abs=1.0)
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+def test_audiobook_joins_sides_recorded_apart(tmp_path):
+    sides = []
+    for name, seconds, sr in (("side-a.wav", 3.0, 22050), ("side-b.wav", 2.0, 48000)):
+        demo.write_wav(tmp_path / name,
+                       demo.synth_recording(sr, turns=(), seconds=seconds), sr)
+        sides += ["--audio", str(tmp_path / name)]
+    out = tmp_path / "tape"
+    assert imp.main(["audiobook", "--title", "Tape", *sides, "--out", str(out)]) == 0
+    assert readalongbox.load_book(out).duration == pytest.approx(5.0, abs=0.2)
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+def test_book_keeps_its_length_and_comes_out_at_the_loudness(tmp_path):
+    quiet = tmp_path / "quiet.wav"
+    sr = 22050
+    demo.write_wav(quiet, 0.1 * demo.synth_recording(sr), sr)
+    out = tmp_path / "book"
+    assert imp.main(["book", "--title", "Demo", "--audio", str(quiet),
+                     "--turns", "6,13.5", "--out", str(out)]) == 0
+    assert loudness(out / "audio.ogg") == pytest.approx(-18.0, abs=1.0)
+    assert imp.duration(out / "audio.ogg") == pytest.approx(demo.DEMO_SECONDS, abs=0.1)
+
+
+@pytest.mark.parametrize("stops, spans", [
+    ([], [(0.0, math.inf)]),
+    ([(0.0, 2.0), (5.0, 11.0), (13.0, math.inf)], [(2.0, 6.0), (11.0, 13.0)]),
+    ([(5.0, 11.0), (13.0, 17.0)], [(0.0, 6.0), (11.0, 14.0), (17.0, math.inf)]),
+    ([(0.0, math.inf)], []),
+])
+def test_kept_spans(stops, spans):
+    assert imp.kept_spans(stops) == spans
+
+
+def _sound(*runs):
+    """Bools per LEVEL_SECS from (seconds, has_sound) runs."""
+    step = imp.LEVEL_SECS
+    return np.concatenate([np.full(round(sec / step), on) for sec, on in runs])
+
+
+@pytest.mark.parametrize("runs, stops", [
+    # a pause between songs is no stop
+    ([(10, True), (3, False), (10, True)], []),
+    # waiting, a click, the leader tape, side A, turning over with clicks,
+    # side B, the end and the eject click
+    ([(120, False), (0.5, True), (12, False), (600, True), (10, False), (0.5, True),
+      (20, False), (0.5, True), (20, False), (480, True), (110, False), (0.5, True),
+      (5, False)],
+     [(0.0, 132.5), (732.5, 783.5), (1263.5, math.inf)]),
+    # a recording that starts and ends with sound
+    ([(30, True), (8, False), (30, True)], [(30.0, 38.0)]),
+])
+def test_find_stops(runs, stops):
+    found = imp.find_stops(_sound(*runs))
+    assert [(round(a, 3), round(b, 3)) for a, b in found] == stops

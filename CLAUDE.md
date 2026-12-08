@@ -57,6 +57,10 @@ Supervisor gate as in smashbox: hold the top-left corner or type `iddqd`. Do not
 
 Features are log band energies (24 log-spaced bands, 300 to 7000 Hz, 16 ms hop). Each band is whitened by the recording's median and spread, and only the top `CHIME_BAND_FRACTION` of bands where the reference stands out take part, so the narration and music inside a reference cut from the tape do not match narration elsewhere. The score is the Pearson correlation per frame; peaks above `--threshold` (0.5) at least `--min-gap` seconds apart are turns. On the synthetic tests the chimes score about 0.99 and nothing else above 0.25; real tapes have not been tried yet.
 
+### Recording processing (`encode` in the same tool)
+
+Both `book` and `audiobook` transcode through `encode`: mono 44.1 kHz Ogg Vorbis, a 40 Hz high-pass, and two-pass `loudnorm` to `LOUDNESS` (-18 LUFS) with one linear gain, so every book plays at the same volume. `audiobook` also cuts where the player was stopped (`find_stops` over `sound_levels`, one level per `LEVEL_SECS`): a stretch below `STOPPED_DB` for `STOPPED_SECS` or more is a stop, sound under `CLICK_SECS` between two stops is the player's buttons and joins them, stops at either end are removed and one between sides is shortened to a second. The pauses between songs on a pre-recorded tape can be as quiet as a stopped player, hence the 5 s minimum. The spans are cut with `asplit`/`atrim`/`concat`, because `aselect` dropped no audio frames in ffmpeg 8.0.1. Tapes are recorded on the Windows host through a UCA222 with Windows' ffmpeg.exe (dshow), started from WSL; the stopped player reads about -95 dB there, the leader tape about -80 dB.
+
 ## Smashbox (`apps/smashbox/smashbox.py`)
 
 Single file, one class `Smashbox` that owns everything. Section banners (`# Themes`, `# Clip-art`, `# Audio`, `# Particles and floating letters`, `# Main app`) carve it into:
