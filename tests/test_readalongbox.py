@@ -79,7 +79,11 @@ tags = ["04:a1:b2:c3", "DEADBEEF"]
     ('audio = \n', ("audio.ogg",), "book.toml"),
     ('audio = "audio.ogg"\nturns = [5, inf]\n', ("audio.ogg",), "finite"),
     ('audio = "audio.ogg"\nturns = [5, nan, 9]\n', ("audio.ogg",), "finite"),
-    ('audio = "audio.ogg"\npages = [{x = 1}]\n', ("audio.ogg",), "pages must be a file name"),
+    ('audio = "audio.ogg"\nturns = [5]\npages = [{x = 1}]\n', ("audio.ogg",),
+     "pages must be a file name"),
+    ('audio = "audio.ogg"\nturns = [5]\nchapters = [5]\n', ("audio.ogg",), "not both"),
+    ('audio = "audio.ogg"\nchapters = [5, 3]\n', ("audio.ogg",), "chapters must be positive"),
+    ('audio = "audio.ogg"\npages = ["p.jpg"]\n', ("audio.ogg", "p.jpg"), "pages need turns"),
 ])
 def test_load_book_rejects(tmp_path, toml, files, message):
     with pytest.raises(BookError, match=message):
@@ -260,6 +264,12 @@ def test_load_audiobook(tmp_path):
         tmp_path / "ra", 'audio = "audio.ogg"\nturns = [4]\n')).audiobook
 
 
+def test_load_audiobook_with_chapters(tmp_path):
+    book = readalongbox.load_book(write_book(
+        tmp_path / "tape", 'audio = "audio.ogg"\nchapters = [30.5, 70]\nduration = 100\n'))
+    assert book.audiobook and book.turns == (30.5, 70.0) and book.page_count == 3
+
+
 @pytest.mark.parametrize("value", ["0", "-3", '"long"', "true", "nan"])
 def test_load_book_rejects_a_bad_duration(tmp_path, value):
     with pytest.raises(BookError, match="duration"):
@@ -354,6 +364,36 @@ def test_an_audiobook_played_to_the_end_starts_over(audiobook_app, state_dir):
     app.tick_reading()
     assert app.finished_at is not None
     assert readalongbox.Bookmarks(state_dir).get(tape) == 0.0
+
+
+def test_next_and_prev_move_between_chapters(tmp_path, monkeypatch, state_dir):
+    write_book(tmp_path / "songs", 'title = "songs"\naudio = "audio.ogg"\n'
+               'chapters = [30, 70]\nduration = 100\ntags = ["0E"]\n')
+    monkeypatch.setenv("READALONGBOX_BOOKS_DIR", str(tmp_path))
+    monkeypatch.setattr(readalongbox, "pcsc_readers", None)
+    monkeypatch.setattr(readalongbox, "gpiozero", None)
+    monkeypatch.setattr(readalongbox, "DeviceManager", None)
+    app = readalongbox.Readalongbox(headless=True)
+    try:
+        app.handle_tag("0E")
+        app.handle_button("next")
+        assert app.page == 1 and app.playback.paused
+        assert app.playback.position() == pytest.approx(30.0)
+        # A jump is kept at once, in case the plug is pulled next.
+        assert readalongbox.Bookmarks(state_dir).get(app.book) == pytest.approx(30.0)
+        app.handle_button("next")
+        app.handle_button("next")  # there is no fourth chapter
+        assert app.page == 2
+        app.handle_button("prev")
+        assert app.page == 1
+        app.playback._offset += 10.0  # ten seconds into the chapter
+        app.handle_button("prev")
+        assert app.page == 1 and app.playback.position() == pytest.approx(30.0)
+        app.handle_button("prev")
+        assert app.page == 0
+    finally:
+        app.playback.stop()
+        pygame.quit()
 
 
 def test_left_and_right_skip_in_an_audiobook(audiobook_app):
@@ -634,10 +674,10 @@ def test_headless_buttons(mock_pins, tmp_path, monkeypatch):
         assert lit(mock_pins, "next") and lit(mock_pins, "stop")
         press(mock_pins, "next")
         app.handle_buttons()
-        assert app.page == 1
+        assert app.page == 1 and app.playback.paused  # turning a page does not start it
         press(mock_pins, "play")
         app.handle_buttons()
-        assert app.playback.paused
+        assert not app.playback.paused
         press(mock_pins, "stop")
         app.handle_buttons()
         assert app.state == "shelf" and not lit(mock_pins, "stop")
@@ -698,18 +738,29 @@ KEY = {name: key for key, name in readalongbox.DECK_KEYS.items()}
 def test_deck_panel_draws_only_changes(deck_panel, tmp_path):
     assert deck_panel.status == "Stream Deck Mini"
     book = _book_with_cover(tmp_path)
-    deck_panel.show(PLAYING, book, 1)
+    deck_panel.show(PLAYING, book, 0)
     assert sorted(deck_panel.writes) == ALL_KEYS
     deck_panel.writes.clear()
-    deck_panel.show(PLAYING, book, 1)
-    deck_panel.show(PLAYING, book, 2)  # the page is not on the deck
+    deck_panel.show(PLAYING, book, 0)
+    deck_panel.show(PLAYING, book, 1)  # the page number is not on the deck
     assert deck_panel.writes == []
+    deck_panel.show(PLAYING, book, 2)
+    assert deck_panel.writes == [KEY["next"]]  # goes black on the last page
+    deck_panel.writes.clear()
     deck_panel.show(PLAYING, book, 2, volume=len(readalongbox.VOLUME_DB) - 1)
     assert deck_panel.writes == [KEY["louder"]]  # goes black at the loudest
     deck_panel.writes.clear()
     deck_panel.show(readalongbox.led_states(False, False, False), None, 0)
-    # All black: louder already was, at the loudest.
-    assert sorted(deck_panel.writes) == sorted(KEY[n] for n in ("cover", "quieter", "play"))
+    # All black: louder and next already were.
+    assert sorted(deck_panel.writes) == sorted(
+        KEY[n] for n in ("cover", "quieter", "prev", "play"))
+
+
+def test_deck_panel_has_no_prev_and_next_in_a_book_of_one_chapter(deck_panel, tmp_path):
+    import dataclasses
+    book = dataclasses.replace(_book_with_cover(tmp_path), turns=(), audiobook=True)
+    deck_panel.show(PLAYING, book, 0)
+    assert deck_panel._shown[KEY["prev"]] == deck_panel._shown[KEY["next"]] == ("blank",)
 
 
 def test_deck_panel_is_black_and_ignores_keys_without_a_book(deck_panel):
@@ -729,7 +780,7 @@ def test_deck_panel_queues_the_keys_that_show_something(deck_panel, tmp_path):
     while not deck_panel.presses_seen.empty():
         seen.append(deck_panel.presses_seen.get_nowait())
     # The cover plays as the play key does; quieter is black at the quietest.
-    assert seen == ["play", "louder", "play"]
+    assert seen == ["play", "louder", "prev", "play", "next"]
 
 
 def test_deck_panel_draws_a_held_key_pressed_in(deck_panel, tmp_path):
@@ -859,9 +910,12 @@ def test_deck_panel_closes_a_deck_it_cannot_set_up(monkeypatch):
 
 
 def test_deck_layout_fits_the_mini():
-    assert set(readalongbox.DECK_KEYS.values()) == {"cover", "quieter", "louder", "play"}
+    assert set(readalongbox.DECK_KEYS.values()) == {
+        "cover", "quieter", "louder", "prev", "play", "next"}
     assert all(0 <= key < readalongbox.DECK_KEY_COUNT for key in readalongbox.DECK_KEYS)
-    assert KEY["play"] == 4  # the middle of the bottom row, nearest the child
+    # Play in the middle of the bottom row, nearest the child, between
+    # back and forth.
+    assert (KEY["prev"], KEY["play"], KEY["next"]) == (3, 4, 5)
 
 
 def test_papirus_hat_present(tmp_path):
@@ -909,12 +963,12 @@ def test_papirus_frame(tmp_path):
     assert _icon_cell(pressed, "next") < 128 < _icon_cell(pressed, "prev")
 
 
-def test_papirus_frame_has_no_page_number_for_an_audiobook(tmp_path):
+def test_papirus_frame_has_no_page_number_for_a_book_of_one_chapter(tmp_path):
     pytest.importorskip("PIL")
     import dataclasses
     from PIL import ImageChops
-    audiobook = _book_with_cover(tmp_path)
-    readalong = dataclasses.replace(audiobook, turns=(5.0,))
+    audiobook = dataclasses.replace(_book_with_cover(tmp_path), turns=(), audiobook=True)
+    readalong = dataclasses.replace(audiobook, turns=(5.0,), audiobook=False)
     blank = dataclasses.replace(audiobook, title="")
     size = (264, 176)
     frames = [readalongbox.papirus_frame(PLAYING, b, 0, None, size)

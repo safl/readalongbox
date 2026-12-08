@@ -10,9 +10,10 @@ so one copy of it, cut from the recording with ``chime``, finds the rest:
 ``book`` correlates its spectrogram against the whole recording, writes the
 onset of each match as a page turn, transcodes the audio to Ogg Vorbis,
 scales any page scans to 1080 lines, and checks the result loads.
-``audiobook`` writes a tape without chimes as an audiobook: its sides,
-one recording or several in the order given, joined into one, with the
-stretches where the player was stopped cut out. Both bring the recording
+``audiobook`` writes a tape as an audiobook: its sides, one recording or
+several in the order given, joined into one, with the stretches where the
+player was stopped cut out, and chapters at the pauses between songs, at
+each sound of a jingle, or at given times. Both bring the recording
 to one loudness, see encode().
 
     readalongbox_import.py chime side-a.wav 41.2 42.4 chime.wav
@@ -21,7 +22,7 @@ to one loudness, see encode().
         --chime chime.wav --pages scans/peter-pan --tag 04A1B2C3D4E5F6 \\
         --out /media/$USER/READALONG/books/peter-pan
     readalongbox_import.py audiobook --title "Jungle Book" --audio side-a.wav \\
-        --audio side-b.wav --cover cover.jpg --tag 04C1D2E3F4A5B6 \\
+        --audio side-b.wav --cover cover.jpg --tag 04C1D2E3F4A5B6 --pauses \\
         --out /media/$USER/READALONG/books/jungle-book
     readalongbox_import.py tag
 
@@ -187,9 +188,31 @@ def kept_spans(stops: list[tuple[float, float]], gap: float = 1.0) -> list[tuple
     return spans
 
 
-def sound_levels(inputs: list[str], graph: str) -> np.ndarray:
-    """One bool per LEVEL_SECS of the joined recording: whether its level
-    is above STOPPED_DB."""
+# A pause between two songs or chapters: at least PAUSE_SECS PAUSE_BELOW_DB
+# below the recording's median level. Its chapter starts PAUSE_LEAD_SECS
+# before the sound returns, so the first note is not cut.
+PAUSE_SECS = 1.0
+PAUSE_BELOW_DB = 30.0
+PAUSE_LEAD_SECS = 0.3
+
+
+def find_pauses(levels: np.ndarray, step: float = LEVEL_SECS) -> list[float]:
+    """Where a chapter starts after each pause, in seconds, from ``levels``,
+    the level in dB per ``step`` seconds. Quiet at either end is no pause."""
+    n = len(levels)
+    if not n:
+        return []
+    quiet = levels < np.median(levels) - PAUSE_BELOW_DB
+    edges = np.flatnonzero(np.diff(np.r_[0, quiet.astype(np.int8), 0]))
+    starts = []
+    for a, b in zip(edges[::2], edges[1::2], strict=True):
+        if a > 0 and b < n and b - a >= PAUSE_SECS / step:
+            starts.append(round(float(max(a, b - PAUSE_LEAD_SECS / step) * step), 2))
+    return starts
+
+
+def levels(inputs: list[str], graph: str) -> np.ndarray:
+    """The level in dB per LEVEL_SECS of the joined recording."""
     raw = subprocess.run(
         ["ffmpeg", "-v", "error", *inputs, "-filter_complex",
          f"{graph},aresample={LEVEL_RATE}[out]", "-map", "[out]", "-f", "s16le", "-"],
@@ -198,7 +221,7 @@ def sound_levels(inputs: list[str], graph: str) -> np.ndarray:
     x = np.frombuffer(raw, dtype="<i2")
     frames = x[:len(x) // step * step].reshape(-1, step).astype(np.float32) / 32768.0
     rms = np.sqrt(np.mean(frames * frames, axis=1))
-    return rms > 10 ** (STOPPED_DB / 20)
+    return 20 * np.log10(np.maximum(rms, 1e-6))
 
 
 def encode(sources: list[Path], out: Path, cut_stops: bool = False):
@@ -218,7 +241,7 @@ def encode(sources: list[Path], out: Path, cut_stops: bool = False):
     graph = "".join(f"[{i}:a]aresample=44100,aformat=channel_layouts=mono[s{i}];"
                     for i in range(n))
     graph += "".join(f"[s{i}]" for i in range(n)) + f"concat=n={n}:v=0:a=1,highpass=f=40"
-    spans = kept_spans(find_stops(sound_levels(inputs, graph))) if cut_stops else []
+    spans = kept_spans(find_stops(levels(inputs, graph) > STOPPED_DB)) if cut_stops else []
     if spans:
         # aselect dropped no audio frames in ffmpeg 8.0.1, so each span is
         # cut out with atrim.
@@ -333,9 +356,22 @@ def duration(path: Path) -> float:
 def cmd_audiobook(args) -> int:
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
-    encode(args.audio, out / "audio.ogg", cut_stops=True)
-    book: dict = {"title": args.title, "audio": "audio.ogg",
-                  "duration": duration(out / "audio.ogg")}
+    audio = out / "audio.ogg"
+    encode(args.audio, audio, cut_stops=True)
+    # The chapters are found in the encoded recording, whose times the box
+    # plays by, after the stops were cut.
+    if args.chapters is not None:
+        chapters = [float(t) for t in args.chapters.split(",") if t.strip()]
+    elif args.chime is not None:
+        chapters = detect_turns(decode(audio), decode(args.chime),
+                                threshold=args.threshold, min_gap=args.min_gap)
+    elif args.pauses:
+        chapters = find_pauses(levels(["-i", str(audio)], "[0:a]anull"))
+    else:
+        chapters = []
+    book: dict = {"title": args.title, "audio": "audio.ogg", "duration": duration(audio)}
+    if chapters:
+        book["chapters"] = chapters
     if args.cover:
         ffmpeg("-i", str(args.cover), "-vf", "scale=-2:'min(1080,ih)'", "-q:v", "3",
                str(out / "cover.jpg"))
@@ -348,7 +384,10 @@ def cmd_audiobook(args) -> int:
     minutes, seconds = divmod(round(loaded.duration), 60)
     n = len(args.audio)
     print(f"{out}: {loaded.title!r}, audiobook of {minutes}:{seconds:02d} "
-          f"from {n} recording{'s' if n > 1 else ''}")
+          f"from {n} recording{'s' if n > 1 else ''}, {loaded.page_count} chapters")
+    if loaded.turns:
+        print("chapters start at " + ", ".join(
+            "0:00" if t == 0 else f"{int(t // 60)}:{t % 60:04.1f}" for t in (0.0, *loaded.turns)))
     return 0
 
 
@@ -422,6 +461,13 @@ def main(argv=None) -> int:
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--cover", type=Path, help="cover image")
     p.add_argument("--tag", action="append", help="RFID tag UID; repeat for more tags")
+    chapters = p.add_mutually_exclusive_group()
+    chapters.add_argument("--pauses", action="store_true",
+                          help="start a chapter after each pause, as between songs")
+    chapters.add_argument("--chime", type=Path,
+                          help="start a chapter at each sound of this jingle, from chime")
+    chapters.add_argument("--chapters", help="comma-separated seconds where chapters start")
+    detection_args(p)
     p.set_defaults(func=cmd_audiobook)
 
     p = sub.add_parser("tag", help="print the UID of the tag on a PC/SC reader")

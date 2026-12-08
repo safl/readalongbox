@@ -197,3 +197,48 @@ def _sound(*runs):
 def test_find_stops(runs, stops):
     found = imp.find_stops(_sound(*runs))
     assert [(round(a, 3), round(b, 3)) for a, b in found] == stops
+
+
+def _levels(*runs):
+    """dB per LEVEL_SECS from (seconds, dB) runs."""
+    step = imp.LEVEL_SECS
+    return np.concatenate([np.full(round(sec / step), db, dtype=np.float32) for sec, db in runs])
+
+
+def test_find_pauses():
+    lead = imp.PAUSE_LEAD_SECS
+    found = imp.find_pauses(_levels((0.5, -90), (30, -20), (3, -95), (40, -22), (0.5, -60),
+                                    (20, -20), (2, -100)))
+    # The 0.5 s dip within a song is no pause, nor is quiet at either end.
+    assert found == pytest.approx([33.5 - lead])
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+def test_audiobook_finds_chapters_at_the_pauses(tmp_path):
+    sr = 22050
+    song = lambda seconds, seed: demo.synth_recording(  # noqa: E731
+        sr, turns=(), seconds=seconds, seed=seed)
+    pause = np.zeros(int(2.0 * sr), dtype=np.float32)
+    demo.write_wav(tmp_path / "songs.wav",
+                   np.concatenate([song(4, 1), pause, song(4, 2), pause, song(3, 3)]), sr)
+    out = tmp_path / "songs"
+    assert imp.main(["audiobook", "--title", "Songs", "--audio", str(tmp_path / "songs.wav"),
+                     "--pauses", "--out", str(out)]) == 0
+    book = readalongbox.load_book(out)
+    assert book.audiobook and book.page_count == 3
+    assert book.turns == pytest.approx([6.0 - imp.PAUSE_LEAD_SECS, 12.0 - imp.PAUSE_LEAD_SECS],
+                                       abs=0.15)
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+def test_audiobook_finds_chapters_at_a_jingle(tmp_path):
+    raw = tmp_path / "raw"
+    demo.main([str(raw)])
+    chime = raw / "chime.wav"
+    assert imp.main(["chime", str(raw / "side-a.wav"), "6.0", "6.9", str(chime)]) == 0
+    out = tmp_path / "story"
+    assert imp.main(["audiobook", "--title", "Story", "--audio", str(raw / "side-a.wav"),
+                     "--chime", str(chime), "--out", str(out)]) == 0
+    book = readalongbox.load_book(out)
+    assert book.audiobook
+    assert np.allclose(book.turns, demo.DEMO_TURNS, atol=2 * FRAME_SECONDS)

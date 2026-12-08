@@ -9,9 +9,9 @@ optionally with scans of the pages. The shelf shows the covers; choosing a
 book, or placing its RFID tag on the reader, plays the recording. With
 scans, the page on screen turns at each chime. Without them, the cover is
 shown with a page counter that advances at each chime, for reading along
-in the printed book. A book without chimes is an audiobook: it shows its
-cover, and opens where it was left, see Bookmarks. Books are read from a
-USB stick, see books_roots().
+in the printed book. An audiobook has chapters in place of pages, or none:
+it shows its cover, and opens where it was left, see Bookmarks. Books are
+read from a USB stick, see books_roots().
 
 Without a display (READALONGBOX_HEADLESS=1), a book's tag starts it, the same
 tag again pauses and resumes it, and an unknown tag plays a short two-tone
@@ -124,7 +124,7 @@ RESUME_REWIND_SECS = 5.0
 # While an audiobook plays, its position is written this often, since the
 # box is usually stopped by pulling the plug.
 BOOKMARK_SECS = 30.0
-# The left and right keys skip this far in an audiobook.
+# The left and right keys skip this far in an audiobook without chapters.
 SKIP_SECS = 30.0
 
 
@@ -142,14 +142,13 @@ class Book:
     pages: tuple[Path, ...]
     tags: tuple[str, ...]
     duration: float | None = None
+    # For an audiobook, ``turns`` holds where its chapters start, and each
+    # chapter counts as a page.
+    audiobook: bool = False
 
     @property
     def page_count(self) -> int:
         return len(self.turns) + 1
-
-    @property
-    def audiobook(self) -> bool:
-        return not self.turns
 
 
 _HEX_RE = re.compile(r"^[0-9A-F]+$")
@@ -196,21 +195,28 @@ def load_book(directory: Path) -> Book:
         raise BookError("audio is missing")
     audio = _book_file(directory, data["audio"], "audio", AUDIO_EXTS)
 
-    turns = data.get("turns", [])
+    if "turns" in data and "chapters" in data:
+        raise BookError("a book has turns or chapters, not both")
+    # A book without turns is an audiobook, with or without chapters.
+    audiobook = "turns" not in data
+    key = "chapters" if audiobook else "turns"
+    turns = data.get(key, [])
     if not isinstance(turns, list) or not all(
             isinstance(t, (int, float)) and not isinstance(t, bool) for t in turns):
-        raise BookError("turns must be a list of seconds")
+        raise BookError(f"{key} must be a list of seconds")
     turns = tuple(float(t) for t in turns)
     if not all(math.isfinite(t) for t in turns):
-        raise BookError("turns must be finite")
+        raise BookError(f"{key} must be finite")
     if any(t <= 0 for t in turns) or any(b <= a for a, b in zip(turns, turns[1:], strict=False)):
-        raise BookError("turns must be positive and increasing")
+        raise BookError(f"{key} must be positive and increasing")
 
     cover = None
     if "cover" in data:
         cover = _book_file(directory, data["cover"], "cover", IMAGE_EXTS)
 
     pages = data.get("pages", [])
+    if audiobook and pages:
+        raise BookError("pages need turns")
     if not isinstance(pages, list):
         raise BookError("pages must be a list of file names")
     pages = tuple(_book_file(directory, p, "pages", IMAGE_EXTS) for p in pages)
@@ -232,7 +238,7 @@ def load_book(directory: Path) -> Book:
             raise BookError("duration must be a positive number of seconds")
         duration = float(duration)
 
-    return Book(directory, title.strip(), audio, turns, cover, pages, tags, duration)
+    return Book(directory, title.strip(), audio, turns, cover, pages, tags, duration, audiobook)
 
 
 def books_roots() -> list[Path]:
@@ -572,7 +578,7 @@ class ButtonPanel:
 # for a child of three: the book's cover, quieter and louder on the top
 # row, and play alone in the middle of the bottom row, nearest the child.
 # The keys left out stay black. Paging and stop are on the keyboard.
-DECK_KEYS = {0: "cover", 1: "quieter", 2: "louder", 4: "play"}
+DECK_KEYS = {0: "cover", 1: "quieter", 2: "louder", 3: "prev", 4: "play", 5: "next"}
 DECK_KEY_COUNT = 6
 DECK_FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 ICON_COLORS = {"play": (80, 200, 120), "prev": (90, 160, 255),
@@ -852,7 +858,7 @@ class StreamDeckPanel:
         if not self.deck.connected():
             self.close()
             return
-        wants = self._wants(states, book, volume)
+        wants = self._wants(states, book, page, volume)
         self._active = {DECK_KEYS[key] for key, want in wants.items() if want[0] != "blank"}
         for key, want in wants.items():
             if self._shown.get(key) == want:
@@ -866,9 +872,11 @@ class StreamDeckPanel:
                 return
             self._shown[key] = want
 
-    def _wants(self, states: dict[str, str], book: Book | None, volume: int) -> dict:
+    def _wants(self, states: dict[str, str], book: Book | None, page: int,
+               volume: int) -> dict:
         """What each key shows, as the arguments of its face: ("blank",)
-        for a key that does nothing now."""
+        for a key that does nothing now. Previous and next show only in a
+        book with pages or chapters, and next not on the last."""
         glow = deck_pulse(time.monotonic())
         wants = {}
         for key in range(DECK_KEY_COUNT):
@@ -886,6 +894,9 @@ class StreamDeckPanel:
                 icon, color = deck_icon(name, states[name], True)
                 pulse = glow if states[name] == "blink" and not held else 0.0
                 want = (name, icon, color, held, pulse)
+            elif (name in ("prev", "next") and states[name] != "off" and book.page_count > 1
+                  and (name == "prev" or page + 1 < book.page_count)):
+                want = (name, name, ICON_COLORS[name], held, 0.0)
             wants[key] = want
         return wants
 
@@ -1010,7 +1021,7 @@ def papirus_frame(states: dict[str, str], book: Book | None, page: int,
     title = wrap_words(book.title, title_font.getlength, w - box[0] - 16)[:2]
     for i, line in enumerate(title):
         _draw_centered(draw, (right, top + 14 + i * 17), line, title_font, 0)
-    if not book.audiobook:
+    if book.page_count > 1:
         _draw_centered(draw, (right, top + 72), str(page + 1), _deck_font(44), 0)
         _draw_centered(draw, (right, top + 108), f"/ {book.page_count}", _deck_font(18), 0)
     return img.convert("1")
@@ -1188,7 +1199,8 @@ class Playback:
         self.end_after = last + 20.0
 
     def seek(self, book: Book, at: float):
-        self.start(book, at)
+        """Moves to ``at`` seconds, paused or playing as before."""
+        self.start(book, at, paused=self.paused)
 
     def toggle_pause(self):
         self.paused = not self.paused
@@ -1518,6 +1530,7 @@ class Readalongbox:
         self.finished_at = None
         self.playback.seek(self.book, page_start(self.book.turns, page))
         self._show_page(page)
+        self.save_bookmark()
 
     def previous_page(self):
         into = self.playback.position() - page_start(self.book.turns, self.page)
@@ -1526,10 +1539,8 @@ class Readalongbox:
     def skip(self, seconds: float):
         """Moves an audiobook ``seconds`` on, or back for a negative value,
         keeping it paused or playing."""
-        paused = self.playback.paused
         self.finished_at = None
-        self.playback.start(self.book, at=max(0.0, self.playback.position() + seconds),
-                            paused=paused)
+        self.playback.seek(self.book, max(0.0, self.playback.position() + seconds))
 
     def tick_reading(self):
         now = time.monotonic()
@@ -1673,12 +1684,12 @@ class Readalongbox:
             if self.finished_at is None:
                 self.playback.toggle_pause()
         elif key == pygame.K_RIGHT:
-            if self.book.audiobook:
+            if self.book.page_count == 1:
                 self.skip(SKIP_SECS)
             elif self.page + 1 < self.book.page_count:
                 self.goto_page(self.page + 1)
         elif key == pygame.K_LEFT:
-            if self.book.audiobook:
+            if self.book.page_count == 1:
                 self.skip(-SKIP_SECS)
             else:
                 self.previous_page()
@@ -1807,8 +1818,8 @@ class Readalongbox:
             self._draw_play_invite()
 
     def _draw_audiobook(self):
-        """The cover, and under it how far the recording has played when
-        the book gives its duration."""
+        """The cover, and under it how far the recording has played, with
+        a notch per chapter, when the book gives its duration."""
         w, h = self.size
         cover = self.cover_texture(self.book, (int(w * 0.7), int(h * 0.75)))
         self._blit(cover, w / 2, h * 0.44)
@@ -1822,6 +1833,10 @@ class Readalongbox:
         r.fill_rect((x, y, bw, bh))
         r.draw_color = (*ACCENT, 255)
         r.fill_rect((x, y, int(bw * done), bh))
+        # A notch where each chapter starts.
+        r.draw_color = (*BG, 255)
+        for t in self.book.turns:
+            r.fill_rect((x + int(bw * t / self.book.duration) - 1, y, 2, bh))
 
     def _draw_play_invite(self):
         """Dims the page under a play symbol that breathes with the deck's
