@@ -106,3 +106,21 @@ def test_book_refuses_page_count_mismatch(tmp_path):
                    "--out", str(tmp_path / "out")])
     assert rc == 1
     assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+def test_audiobook_joins_the_sides(tmp_path):
+    sides = []
+    for name, seconds in (("side-a.wav", 3.0), ("side-b.wav", 2.0)):
+        demo.write_wav(tmp_path / name,
+                       demo.synth_recording(22050, turns=(), seconds=seconds), 22050)
+        sides.append(tmp_path / name)
+    out = tmp_path / "books" / "tape"
+    args = ["audiobook", "--title", "Tape", "--tag", "0C"]
+    for side in sides:
+        args += ["--audio", str(side)]
+    assert imp.main([*args, "--out", str(out)]) == 0
+    book = readalongbox.load_book(out)
+    assert book.audiobook
+    assert book.duration == pytest.approx(5.0, abs=0.1)
+    assert book.tags == ("0C",)

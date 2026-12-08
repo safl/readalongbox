@@ -3,22 +3,27 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Turn a digitized read-along tape side into a readalongbox book directory.
+"""Turn a digitized tape into a readalongbox book directory.
 
 The page-turn chime is the same recording each time it sounds on a tape,
 so one copy of it, cut from the recording with ``chime``, finds the rest:
 ``book`` correlates its spectrogram against the whole recording, writes the
 onset of each match as a page turn, transcodes the audio to Ogg Vorbis,
 scales any page scans to 1080 lines, and checks the result loads.
+``audiobook`` writes a tape without chimes as an audiobook, its sides
+joined into one recording in the order given.
 
     readalongbox_import.py chime side-a.wav 41.2 42.4 chime.wav
     readalongbox_import.py turns side-a.wav chime.wav
     readalongbox_import.py book --title "Peter Pan" --audio side-a.wav \\
         --chime chime.wav --pages scans/peter-pan --tag 04A1B2C3D4E5F6 \\
         --out /media/$USER/READALONG/books/peter-pan
+    readalongbox_import.py audiobook --title "Jungle Book" --audio side-a.wav \\
+        --audio side-b.wav --cover cover.jpg --tag 04C1D2E3F4A5B6 \\
+        --out /media/$USER/READALONG/books/jungle-book
     readalongbox_import.py tag
 
-Needs ffmpeg on PATH, numpy, and pyscard for ``tag``.
+Needs ffmpeg and ffprobe on PATH, numpy, and pyscard for ``tag``.
 """
 
 from __future__ import annotations
@@ -203,6 +208,42 @@ def cmd_book(args) -> int:
     return 0
 
 
+def duration(path: Path) -> float:
+    out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                          "-of", "csv=p=0", str(path)],
+                         check=True, capture_output=True, text=True).stdout
+    return round(float(out), 1)
+
+
+def cmd_audiobook(args) -> int:
+    out = args.out
+    out.mkdir(parents=True, exist_ok=True)
+    inputs = [a for path in args.audio for a in ("-i", str(path))]
+    # Each side is resampled to mono 44.1 kHz first, since concat needs its
+    # inputs in one format and tape sides may have been digitized apart.
+    n = len(args.audio)
+    graph = "".join(f"[{i}:a]aresample=44100,aformat=channel_layouts=mono[s{i}];"
+                    for i in range(n))
+    graph += "".join(f"[s{i}]" for i in range(n)) + f"concat=n={n}:v=0:a=1[out]"
+    ffmpeg(*inputs, "-filter_complex", graph, "-map", "[out]",
+           "-c:a", "libvorbis", "-q:a", "4", str(out / "audio.ogg"))
+    book: dict = {"title": args.title, "audio": "audio.ogg",
+                  "duration": duration(out / "audio.ogg")}
+    if args.cover:
+        ffmpeg("-i", str(args.cover), "-vf", "scale=-2:'min(1080,ih)'", "-q:v", "3",
+               str(out / "cover.jpg"))
+        book["cover"] = "cover.jpg"
+    if args.tag:
+        book["tags"] = [readalongbox.normalize_tag(t) for t in args.tag]
+    write_book_toml(out / readalongbox.BOOK_FILE, book)
+
+    loaded = readalongbox.load_book(out)
+    minutes, seconds = divmod(round(loaded.duration), 60)
+    print(f"{out}: {loaded.title!r}, audiobook of {minutes}:{seconds:02d} "
+          f"from {n} side{'s' if n > 1 else ''}")
+    return 0
+
+
 def cmd_tag(args) -> int:
     try:
         from smartcard.System import readers
@@ -265,6 +306,15 @@ def main(argv=None) -> int:
     p.add_argument("--tag", action="append", help="RFID tag UID; repeat for more tags")
     detection_args(p)
     p.set_defaults(func=cmd_book)
+
+    p = sub.add_parser("audiobook", help="write an audiobook directory")
+    p.add_argument("--title", required=True)
+    p.add_argument("--audio", type=Path, action="append", required=True,
+                   help="a tape side recording; repeat for each side, in order")
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--cover", type=Path, help="cover image")
+    p.add_argument("--tag", action="append", help="RFID tag UID; repeat for more tags")
+    p.set_defaults(func=cmd_audiobook)
 
     p = sub.add_parser("tag", help="print the UID of the tag on a PC/SC reader")
     p.add_argument("--timeout", type=float, default=30.0)

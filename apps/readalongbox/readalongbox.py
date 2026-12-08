@@ -9,7 +9,9 @@ optionally with scans of the pages. The shelf shows the covers; choosing a
 book, or placing its RFID tag on the reader, plays the recording. With
 scans, the page on screen turns at each chime. Without them, the cover is
 shown with a page counter that advances at each chime, for reading along
-in the printed book. Books are read from a USB stick, see books_roots().
+in the printed book. A book without chimes is an audiobook: it shows its
+cover, and opens where it was left, see Bookmarks. Books are read from a
+USB stick, see books_roots().
 
 Without a display (READALONGBOX_HEADLESS=1), a book's tag starts it, the same
 tag again pauses and resumes it, and an unknown tag plays a short two-tone
@@ -43,6 +45,7 @@ import array
 import fcntl
 import bisect
 import functools
+import json
 import math
 import os
 import queue
@@ -115,6 +118,14 @@ AUDIO_EXTS = (".ogg", ".mp3")
 IMAGE_EXTS = (".jpg", ".jpeg", ".png")
 # The USB stick is mounted here by the image, see rootfs/etc/udev/rules.d/.
 USB_BOOKS_DIR = Path("/media/readalong/books")
+# An audiobook opens this far before where it was left, so the listener
+# hears the sentence that was cut off.
+RESUME_REWIND_SECS = 5.0
+# While an audiobook plays, its position is written this often, since the
+# box is usually stopped by pulling the plug.
+BOOKMARK_SECS = 30.0
+# The left and right keys skip this far in an audiobook.
+SKIP_SECS = 30.0
 
 
 class BookError(Exception):
@@ -130,10 +141,15 @@ class Book:
     cover: Path | None
     pages: tuple[Path, ...]
     tags: tuple[str, ...]
+    duration: float | None = None
 
     @property
     def page_count(self) -> int:
         return len(self.turns) + 1
+
+    @property
+    def audiobook(self) -> bool:
+        return not self.turns
 
 
 _HEX_RE = re.compile(r"^[0-9A-F]+$")
@@ -209,7 +225,14 @@ def load_book(directory: Path) -> Book:
         raise BookError("tags must be a list of UIDs")
     tags = tuple(normalize_tag(t) for t in tags)
 
-    return Book(directory, title.strip(), audio, turns, cover, pages, tags)
+    duration = data.get("duration")
+    if duration is not None:
+        if (not isinstance(duration, (int, float)) or isinstance(duration, bool)
+                or not math.isfinite(duration) or duration <= 0):
+            raise BookError("duration must be a positive number of seconds")
+        duration = float(duration)
+
+    return Book(directory, title.strip(), audio, turns, cover, pages, tags, duration)
 
 
 def books_roots() -> list[Path]:
@@ -251,6 +274,62 @@ def load_library(roots: list[Path]) -> tuple[list[Book], list[str]]:
             else:
                 owner[tag] = b
     return books, errors
+
+
+def state_dir() -> Path:
+    """Where the app keeps what it must remember across restarts:
+    ``READALONGBOX_STATE_DIR`` when set, else the XDG state directory."""
+    override = os.environ.get("READALONGBOX_STATE_DIR")
+    if override:
+        return Path(override)
+    base = os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state"
+    return Path(base) / "readalongbox"
+
+
+class Bookmarks:
+    """The position in seconds where each audiobook was left, by the name
+    of its directory, so a book keeps its place when the stick is mounted
+    elsewhere. The file is replaced whole on every change, so a power cut
+    leaves the old or the new file and never half of one."""
+
+    FILE = "bookmarks.json"
+
+    def __init__(self, directory: Path):
+        self.path = Path(directory) / self.FILE
+        self.positions: dict[str, float] = {}
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            self.positions = {k: float(v) for k, v in data.items()
+                              if isinstance(v, (int, float)) and math.isfinite(v)}
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, AttributeError) as e:
+            print(f"[bookmarks] {self.path}: {e}; starting without", flush=True)
+
+    def get(self, book: Book) -> float:
+        return self.positions.get(book.path.name, 0.0)
+
+    def set(self, book: Book, seconds: float):
+        seconds = round(max(0.0, seconds), 1)
+        if self.positions.get(book.path.name) != seconds:
+            self.positions[book.path.name] = seconds
+            self._write()
+
+    def clear(self, book: Book):
+        if self.positions.pop(book.path.name, None) is not None:
+            self._write()
+
+    def _write(self):
+        tmp = self.path.with_suffix(".tmp")
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(self.positions, fh, indent=1, sort_keys=True)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, self.path)
+        except OSError as e:
+            print(f"[bookmarks] {self.path}: {e}", flush=True)
 
 
 def book_for_tag(books: list[Book], uid: str) -> Book | None:
@@ -931,8 +1010,9 @@ def papirus_frame(states: dict[str, str], book: Book | None, page: int,
     title = wrap_words(book.title, title_font.getlength, w - box[0] - 16)[:2]
     for i, line in enumerate(title):
         _draw_centered(draw, (right, top + 14 + i * 17), line, title_font, 0)
-    _draw_centered(draw, (right, top + 72), str(page + 1), _deck_font(44), 0)
-    _draw_centered(draw, (right, top + 108), f"/ {book.page_count}", _deck_font(18), 0)
+    if not book.audiobook:
+        _draw_centered(draw, (right, top + 72), str(page + 1), _deck_font(44), 0)
+        _draw_centered(draw, (right, top + 108), f"/ {book.page_count}", _deck_font(18), 0)
     return img.convert("1")
 
 
@@ -1102,9 +1182,10 @@ class Playback:
             except pygame.error as e:
                 print(f"[play] {book.audio}: {e}", flush=True)
         # No sound: let the pages run on the clock and end a while after
-        # the last turn.
+        # the last turn, or the end of an audiobook.
         self._wall_start = time.monotonic()
-        self.end_after = (book.turns[-1] if book.turns else 0.0) + 20.0
+        last = book.turns[-1] if book.turns else book.duration or 0.0
+        self.end_after = last + 20.0
 
     def seek(self, book: Book, at: float):
         self.start(book, at)
@@ -1231,6 +1312,9 @@ class Readalongbox:
         self.state = "shelf"
         self.book: Book | None = None
         self.playback = Playback(self.audio_ok)
+        self.bookmarks = Bookmarks(state_dir())
+        self._bookmarked_at = 0.0
+        self._bookmarked_paused = True
         self.volume_level = VOLUME_DEFAULT
         self.playback.set_gain(volume_gain(self.volume_level))
         self._volume_tones: dict[int, object] = {}
@@ -1378,9 +1462,13 @@ class Readalongbox:
     # ------------------------------------------------------------ reading
 
     def open_book(self, book: Book, paused: bool = True):
-        """Opens ``book`` on its first page. A book opened by its tag waits
-        for play; one chosen on the shelf with play starts at once."""
-        print(f"[play] {book.title} ({book.path})", flush=True)
+        """Opens ``book`` on its first page, or an audiobook where it was
+        left. A book opened by its tag waits for play; one chosen on the
+        shelf with play starts at once."""
+        at = 0.0
+        if book.audiobook:
+            at = max(0.0, self.bookmarks.get(book) - RESUME_REWIND_SECS)
+        print(f"[play] {book.title} ({book.path}) at {at:.0f} s", flush=True)
         self.book = book
         self.state = "reading"
         self.finished_at = None
@@ -1388,9 +1476,24 @@ class Readalongbox:
         self._prev_page_tex = None
         self._page_tex = self._load_page(0)
         self.turned_at = time.monotonic()
-        self.playback.start(book, paused=paused)
+        self.playback.start(book, at=at, paused=paused)
+        self._bookmarked_at = time.monotonic()
+        self._bookmarked_paused = paused
+
+    def save_bookmark(self):
+        """Writes where the open audiobook is, or forgets it once the book
+        has played to the end, so the next scan starts from the top."""
+        if self.book is None or not self.book.audiobook:
+            return
+        if self.finished_at is not None:
+            self.bookmarks.clear(self.book)
+        else:
+            self.bookmarks.set(self.book, self.playback.position())
+        self._bookmarked_at = time.monotonic()
+        self._bookmarked_paused = self.playback.paused
 
     def close_book(self):
+        self.save_bookmark()
         self.playback.stop()
         self.book = None
         self.state = "shelf"
@@ -1420,10 +1523,23 @@ class Readalongbox:
         into = self.playback.position() - page_start(self.book.turns, self.page)
         self.goto_page(self.page if into > 2.0 else self.page - 1)
 
+    def skip(self, seconds: float):
+        """Moves an audiobook ``seconds`` on, or back for a negative value,
+        keeping it paused or playing."""
+        paused = self.playback.paused
+        self.finished_at = None
+        self.playback.start(self.book, at=max(0.0, self.playback.position() + seconds),
+                            paused=paused)
+
     def tick_reading(self):
         now = time.monotonic()
         if self.finished_at is None and self.playback.finished():
             self.finished_at = now
+            self.save_bookmark()
+        elif self.book.audiobook and (
+                self.playback.paused != self._bookmarked_paused
+                or (not self.playback.paused and now - self._bookmarked_at >= BOOKMARK_SECS)):
+            self.save_bookmark()
         if self.finished_at is not None:
             if now - self.finished_at >= self.END_HOLD_SECONDS:
                 self.close_book()
@@ -1452,6 +1568,7 @@ class Readalongbox:
             return
         action = tag_action(book, self.book, self.finished_at is not None)
         if action == "open":
+            self.save_bookmark()
             self.playback.stop()
             self.open_book(book)
         elif action == "toggle":
@@ -1556,10 +1673,15 @@ class Readalongbox:
             if self.finished_at is None:
                 self.playback.toggle_pause()
         elif key == pygame.K_RIGHT:
-            if self.page + 1 < self.book.page_count:
+            if self.book.audiobook:
+                self.skip(SKIP_SECS)
+            elif self.page + 1 < self.book.page_count:
                 self.goto_page(self.page + 1)
         elif key == pygame.K_LEFT:
-            self.previous_page()
+            if self.book.audiobook:
+                self.skip(-SKIP_SECS)
+            else:
+                self.previous_page()
         elif key in (pygame.K_BACKSPACE, pygame.K_HOME):
             self.close_book()
 
@@ -1618,6 +1740,7 @@ class Readalongbox:
             if self.renderer is not None:
                 self.draw()
                 self.renderer.present()
+        self.save_bookmark()
         self.playback.stop()
         for panel in self.panels:
             panel.close()
@@ -1665,7 +1788,9 @@ class Readalongbox:
     def _draw_reading(self):
         w, h = self.size
         fade = min(1.0, (time.monotonic() - self.turned_at) / self.TURN_SECONDS)
-        if self.book.pages:
+        if self.book.audiobook:
+            self._draw_audiobook()
+        elif self.book.pages:
             if self._prev_page_tex and fade < 1.0:
                 self._blit(self._prev_page_tex, w / 2, h / 2, alpha=int(255 * (1 - fade)))
             if self._page_tex:
@@ -1680,6 +1805,23 @@ class Readalongbox:
             self._blit(total, w * 0.75, h * 0.68)
         if self.playback.paused:
             self._draw_play_invite()
+
+    def _draw_audiobook(self):
+        """The cover, and under it how far the recording has played when
+        the book gives its duration."""
+        w, h = self.size
+        cover = self.cover_texture(self.book, (int(w * 0.7), int(h * 0.75)))
+        self._blit(cover, w / 2, h * 0.44)
+        if not self.book.duration:
+            return
+        done = max(0.0, min(1.0, self.playback.position() / self.book.duration))
+        bw, bh = int(w * 0.5), max(4, int(h * 0.018))
+        x, y = int((w - bw) / 2), int(h * 0.9)
+        r = self.renderer
+        r.draw_color = (*DIM, 255)
+        r.fill_rect((x, y, bw, bh))
+        r.draw_color = (*ACCENT, 255)
+        r.fill_rect((x, y, int(bw * done), bh))
 
     def _draw_play_invite(self):
         """Dims the page under a play symbol that breathes with the deck's

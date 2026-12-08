@@ -25,6 +25,15 @@ from readalongbox import Book, BookError
 ROOT = Path(__file__).resolve().parent.parent
 
 
+@pytest.fixture(autouse=True)
+def state_dir(tmp_path, monkeypatch):
+    """Keeps the app's bookmarks out of the home directory of whoever
+    runs the tests."""
+    path = tmp_path / "state"
+    monkeypatch.setenv("READALONGBOX_STATE_DIR", str(path))
+    return path
+
+
 def write_book(directory: Path, toml: str, files=("audio.ogg",)) -> Path:
     directory.mkdir(parents=True)
     for name in files:
@@ -238,6 +247,158 @@ def test_a_waiting_book_draws_the_play_invite(tmp_path, monkeypatch):
     finally:
         app.playback.stop()
         # Textures must go before pygame.quit(), or freeing them later crashes.
+        app.__dict__.clear()
+        gc.collect()
+        pygame.quit()
+
+
+def test_load_audiobook(tmp_path):
+    book = readalongbox.load_book(write_book(
+        tmp_path / "tape", 'audio = "audio.ogg"\nduration = 2700.5\n'))
+    assert book.audiobook and book.duration == 2700.5
+    assert not readalongbox.load_book(write_book(
+        tmp_path / "ra", 'audio = "audio.ogg"\nturns = [4]\n')).audiobook
+
+
+@pytest.mark.parametrize("value", ["0", "-3", '"long"', "true", "nan"])
+def test_load_book_rejects_a_bad_duration(tmp_path, value):
+    with pytest.raises(BookError, match="duration"):
+        readalongbox.load_book(write_book(
+            tmp_path / "b", f'audio = "audio.ogg"\nduration = {value}\n'))
+
+
+def test_bookmarks_survive_a_restart(state_dir):
+    book = _book("tape")
+    marks = readalongbox.Bookmarks(state_dir)
+    assert marks.get(book) == 0.0
+    marks.set(book, 612.34)
+    assert readalongbox.Bookmarks(state_dir).get(book) == 612.3
+    marks.clear(book)
+    assert readalongbox.Bookmarks(state_dir).get(book) == 0.0
+    assert not list(state_dir.glob("*.tmp"))
+
+
+def test_bookmarks_start_empty_from_a_broken_file(state_dir, capsys):
+    state_dir.mkdir()
+    (state_dir / "bookmarks.json").write_text("{not json", encoding="utf-8")
+    assert readalongbox.Bookmarks(state_dir).positions == {}
+    assert "starting without" in capsys.readouterr().out
+
+
+@pytest.fixture
+def audiobook_app(tmp_path, monkeypatch):
+    """The headless app with two audiobooks, "tape" (0C) and "other" (0D),
+    and a read-along book "a" (0A). The audio files are empty, so the
+    positions follow the clock."""
+    write_book(tmp_path / "a", 'title = "a"\naudio = "audio.ogg"\nturns = [5]\ntags = ["0A"]\n')
+    for name, tag in (("tape", "0C"), ("other", "0D")):
+        write_book(tmp_path / name, f'title = "{name}"\naudio = "audio.ogg"\n'
+                   f'duration = 600\ntags = ["{tag}"]\n')
+    monkeypatch.setenv("READALONGBOX_BOOKS_DIR", str(tmp_path))
+    monkeypatch.setattr(readalongbox, "pcsc_readers", None)
+    monkeypatch.setattr(readalongbox, "gpiozero", None)
+    monkeypatch.setattr(readalongbox, "DeviceManager", None)
+    app = readalongbox.Readalongbox(headless=True)
+    yield app
+    app.playback.stop()
+    pygame.quit()
+
+
+def test_an_audiobook_opens_where_it_was_left(audiobook_app, state_dir):
+    app = audiobook_app
+    tape = book_for(app, "tape")
+    app.bookmarks.set(tape, 100.0)
+    app.handle_tag("0C")
+    assert app.playback.paused
+    assert app.playback.position() == pytest.approx(100.0 - readalongbox.RESUME_REWIND_SECS)
+
+
+def test_an_audiobook_is_bookmarked_when_another_book_is_scanned(audiobook_app, state_dir):
+    app = audiobook_app
+    app.handle_tag("0C")
+    app.handle_tag("0C")  # play
+    app.playback._offset += 42.0  # as if it had played for 42 seconds
+    app.handle_tag("0A")
+    saved = readalongbox.Bookmarks(state_dir)
+    assert saved.get(book_for(app, "tape")) == pytest.approx(42.0, abs=0.5)
+    assert saved.get(book_for(app, "a")) == 0.0  # a read-along book starts over
+
+
+def test_an_audiobook_is_bookmarked_on_pause_and_while_playing(
+        audiobook_app, state_dir, monkeypatch):
+    app = audiobook_app
+    tape = book_for(app, "tape")
+    app.handle_tag("0C")
+    app.handle_tag("0C")
+    app.tick_reading()  # play was pressed
+    assert app.bookmarks.get(tape) == pytest.approx(0.0, abs=0.5)
+    app.playback._offset += 10.0
+    app.tick_reading()
+    assert app.bookmarks.get(tape) == pytest.approx(0.0, abs=0.5)  # not due yet
+    monkeypatch.setattr(app, "_bookmarked_at", time.monotonic() - readalongbox.BOOKMARK_SECS)
+    app.tick_reading()
+    assert app.bookmarks.get(tape) == pytest.approx(10.0, abs=0.5)
+    app.playback._offset += 5.0
+    app.handle_tag("0C")  # pause
+    app.tick_reading()
+    assert readalongbox.Bookmarks(state_dir).get(tape) == pytest.approx(15.0, abs=0.5)
+
+
+def test_an_audiobook_played_to_the_end_starts_over(audiobook_app, state_dir):
+    app = audiobook_app
+    tape = book_for(app, "tape")
+    app.bookmarks.set(tape, 300.0)
+    app.handle_tag("0C")
+    app.handle_tag("0C")
+    app.playback._offset = app.playback.end_after
+    app.tick_reading()
+    assert app.finished_at is not None
+    assert readalongbox.Bookmarks(state_dir).get(tape) == 0.0
+
+
+def test_left_and_right_skip_in_an_audiobook(audiobook_app):
+    app = audiobook_app
+    app.bookmarks.set(book_for(app, "tape"), 105.0)
+    app.handle_tag("0C")
+    app._reading_key(pygame.K_RIGHT)
+    assert app.playback.paused
+    assert app.playback.position() == pytest.approx(100.0 + readalongbox.SKIP_SECS)
+    app._reading_key(pygame.K_LEFT)
+    app._reading_key(pygame.K_LEFT)
+    assert app.playback.position() == pytest.approx(100.0 - readalongbox.SKIP_SECS)
+
+
+def book_for(app, title):
+    return next(b for b in app.books if b.title == title)
+
+
+def test_an_audiobook_draws_its_cover_and_progress(tmp_path, monkeypatch):
+    import gc
+    write_book(tmp_path / "tape", 'title = "tape"\naudio = "audio.ogg"\n'
+               'duration = 600\ntags = ["0C"]\n')
+    pygame.quit()
+    monkeypatch.setenv("SDL_VIDEODRIVER", "offscreen")
+    monkeypatch.setenv("SDL_RENDER_DRIVER", "software")
+    monkeypatch.setenv("SDL_AUDIODRIVER", "dummy")
+    monkeypatch.setenv("READALONGBOX_WINDOWED", "1")
+    monkeypatch.setenv("READALONGBOX_BOOKS_DIR", str(tmp_path))
+    monkeypatch.setattr(readalongbox, "pcsc_readers", None)
+    monkeypatch.setattr(readalongbox, "gpiozero", None)
+    monkeypatch.setattr(readalongbox, "DeviceManager", None)
+    app = readalongbox.Readalongbox()
+    try:
+        app.bookmarks.set(app.books[0], 305.0)
+        app.handle_tag("0C")
+        app.handle_tag("0C")
+        app.draw()
+        w, h = app.size
+        bw = int(w * 0.5)
+        x, y = (w - bw) // 2, int(h * 0.9) + 1
+        pixels = app.renderer.to_surface()
+        assert pixels.get_at((x + 2, y))[:3] == readalongbox.ACCENT  # played half
+        assert pixels.get_at((x + bw - 2, y))[:3] == readalongbox.DIM
+    finally:
+        app.playback.stop()
         app.__dict__.clear()
         gc.collect()
         pygame.quit()
@@ -746,6 +907,22 @@ def test_papirus_frame(tmp_path):
     assert shelf.size == size and shelf.mode == "1"
     pressed = readalongbox.papirus_frame(PLAYING, _book_with_cover(tmp_path), 1, "next", size)
     assert _icon_cell(pressed, "next") < 128 < _icon_cell(pressed, "prev")
+
+
+def test_papirus_frame_has_no_page_number_for_an_audiobook(tmp_path):
+    pytest.importorskip("PIL")
+    import dataclasses
+    from PIL import ImageChops
+    audiobook = _book_with_cover(tmp_path)
+    readalong = dataclasses.replace(audiobook, turns=(5.0,))
+    blank = dataclasses.replace(audiobook, title="")
+    size = (264, 176)
+    frames = [readalongbox.papirus_frame(PLAYING, b, 0, None, size)
+              for b in (audiobook, readalong, blank)]
+    # The page number shows, in the right half, only for the read-along book.
+    right = (size[0] // 2, 60, size[0], size[1])
+    assert ImageChops.difference(frames[0], frames[1]).crop(right).getbbox()
+    assert not ImageChops.difference(frames[0], frames[2]).crop((size[0] // 2, 90, *size)).getbbox()
 
 
 def test_papirus_frame_with_a_cover_that_does_not_decode(tmp_path):
