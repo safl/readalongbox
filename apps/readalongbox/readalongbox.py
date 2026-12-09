@@ -592,7 +592,7 @@ class ButtonPanel:
 # for a child of three: the book's cover, quieter and louder on the top
 # row, and play alone in the middle of the bottom row, nearest the child.
 # The keys left out stay black. Paging and stop are on the keyboard.
-DECK_KEYS = {0: "cover", 1: "quieter", 2: "louder", 3: "prev", 5: "next"}
+DECK_KEYS = {0: "cover", 1: "quieter", 2: "louder", 3: "prev", 4: "page", 5: "next"}
 DECK_KEY_COUNT = 6
 DECK_FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 ICON_COLORS = {"play": (80, 200, 120), "prev": (90, 160, 255),
@@ -776,6 +776,21 @@ def deck_cover_image(path: Path | None, size: int, held: bool = False,
     return img
 
 
+@functools.lru_cache(maxsize=16)
+def deck_page_image(page: int, count: int, size: int):
+    """The face of the key between previous and next: the page or chapter
+    playing, ``page`` counted from 1, large, and ``count`` small under it,
+    on a flat dark tile, since the key is not pressed."""
+    s = size * DECK_SUPERSAMPLE
+    img, _ = _deck_tile(s, (58, 62, 78), (30, 32, 42), (74, 78, 96), 0)
+    d = ImageDraw.Draw(img)
+    _draw_centered(d, (s * 0.5, s * 0.42), str(page),
+                   _deck_font(round(s * (0.5 if page < 10 else 0.4))), (255, 255, 255))
+    _draw_centered(d, (s * 0.5, s * 0.78), f"/ {count}", _deck_font(round(s * 0.17)),
+                   (160, 166, 184))
+    return img.resize((size, size), Image.LANCZOS)
+
+
 @functools.lru_cache(maxsize=4)
 def deck_book_image(size: int):
     """The cover key's face for a book without a cover: an open book on an
@@ -861,9 +876,11 @@ class StreamDeckPanel:
     """A Stream Deck as a child's control panel, laid out by DECK_KEYS.
     Without a book every key is black; with one, the keys that do
     something show it, and only those react. The cover is the play and
-    pause key, with a badge saying which. Key presses arrive on the library's reader thread and are
-    queued for the main loop. A deck plugged in later is found within
-    RETRY_SECONDS; one unplugged is dropped and looked for again."""
+    pause key, with a badge saying which, and the key between previous and
+    next shows the page or chapter playing. Key presses arrive on the
+    library's reader thread and are queued for the main loop. A deck
+    plugged in later is found within RETRY_SECONDS; one unplugged is
+    dropped and looked for again."""
 
     RETRY_SECONDS = 5.0
     BRIGHTNESS = 60
@@ -930,7 +947,7 @@ class StreamDeckPanel:
             return
         wants = self._wants(states, book, page, volume)
         self._active = {DECK_KEYS[key] for key, want in wants.items()
-                        if want[0] not in ("blank", "gray")}
+                        if want[0] not in ("blank", "gray", "page")}
         for key, want in wants.items():
             if self._shown.get(key) == want:
                 continue
@@ -948,8 +965,8 @@ class StreamDeckPanel:
         """What each key shows, as the arguments of its face: ("blank",)
         for a key that does nothing in this book, and ("gray", face) for one
         that does nothing until something changes: quieter and louder at
-        either end of VOLUME_DB, and next on the last page. Previous and
-        next show only in a book with pages or chapters."""
+        either end of VOLUME_DB, and next on the last page. Previous, next
+        and the page number show only in a book with pages or chapters."""
         glow = deck_pulse(time.monotonic())
         wants = {}
         for key in range(DECK_KEY_COUNT):
@@ -970,6 +987,8 @@ class StreamDeckPanel:
                 want = ("volume", name, held)
                 if volume == (0 if name == "quieter" else len(VOLUME_DB) - 1):
                     want = ("gray", ("volume", name, False))
+            elif name == "page" and book.page_count > 1:
+                want = ("page", page + 1, book.page_count)
             elif name in ("prev", "next") and states[name] != "off" and book.page_count > 1:
                 want = (name, name, ICON_COLORS[name], held, 0.0)
                 if name == "next" and page + 1 >= book.page_count:
@@ -986,6 +1005,8 @@ class StreamDeckPanel:
             return deck_grayed(self._render(rest[0]))
         if name == "cover":
             return deck_cover_image(rest[0], size, *rest[1:])
+        if name == "page":
+            return deck_page_image(*rest, size)
         if name == "volume":
             return deck_volume_image(rest[0], size, rest[1])
         icon, color, held, glow = rest

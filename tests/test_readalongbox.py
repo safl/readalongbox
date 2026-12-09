@@ -765,10 +765,14 @@ def test_deck_panel_draws_only_changes(deck_panel, tmp_path):
     assert sorted(deck_panel.writes) == ALL_KEYS
     deck_panel.writes.clear()
     deck_panel.show(PLAYING, book, 0)
-    deck_panel.show(PLAYING, book, 1)  # the page number is not on the deck
     assert deck_panel.writes == []
+    deck_panel.show(PLAYING, book, 1)
+    assert deck_panel.writes == [KEY["page"]]
+    assert deck_panel._shown[KEY["page"]] == ("page", 2, 3)
+    deck_panel.writes.clear()
     deck_panel.show(PLAYING, book, 2)
-    assert deck_panel.writes == [KEY["next"]]  # grayed out on the last page
+    # Next is grayed out on the last page.
+    assert sorted(deck_panel.writes) == sorted([KEY["next"], KEY["page"]])
     assert deck_panel._shown[KEY["next"]][0] == "gray"
     deck_panel.writes.clear()
     deck_panel.show(PLAYING, book, 2, volume=len(readalongbox.VOLUME_DB) - 1)
@@ -776,8 +780,7 @@ def test_deck_panel_draws_only_changes(deck_panel, tmp_path):
     assert deck_panel._shown[KEY["louder"]][0] == "gray"
     deck_panel.writes.clear()
     deck_panel.show(readalongbox.led_states(False, False, False), None, 0)
-    # All black without a book; the key without a control already was.
-    assert sorted(deck_panel.writes) == sorted(readalongbox.DECK_KEYS)
+    assert sorted(deck_panel.writes) == ALL_KEYS  # all black without a book
 
 
 def test_deck_panel_has_no_prev_and_next_in_a_book_of_one_chapter(deck_panel, tmp_path):
@@ -785,6 +788,7 @@ def test_deck_panel_has_no_prev_and_next_in_a_book_of_one_chapter(deck_panel, tm
     book = dataclasses.replace(_book_with_cover(tmp_path), turns=(), audiobook=True)
     deck_panel.show(PLAYING, book, 0)
     assert deck_panel._shown[KEY["prev"]] == deck_panel._shown[KEY["next"]] == ("blank",)
+    assert deck_panel._shown[KEY["page"]] == ("blank",)
 
 
 def test_deck_panel_is_black_and_ignores_keys_without_a_book(deck_panel):
@@ -804,7 +808,7 @@ def test_deck_panel_queues_the_keys_that_show_something(deck_panel, tmp_path):
     while not deck_panel.presses_seen.empty():
         seen.append(deck_panel.presses_seen.get_nowait())
     # The cover is the play key; quieter is grayed out at the quietest and
-    # does nothing, and so does the key without a control.
+    # does nothing, and the page number is not a key to press.
     assert seen == ["play", "louder", "prev", "next"]
     assert deck_panel._shown[KEY["quieter"]][0] == "gray"
 
@@ -984,11 +988,12 @@ def test_deck_panel_closes_a_deck_it_cannot_set_up(monkeypatch):
 
 
 def test_deck_layout_fits_the_mini():
-    assert set(readalongbox.DECK_KEYS.values()) == {"cover", "quieter", "louder", "prev", "next"}
+    assert set(readalongbox.DECK_KEYS.values()) == {
+        "cover", "quieter", "louder", "prev", "page", "next"}
     assert all(0 <= key < readalongbox.DECK_KEY_COUNT for key in readalongbox.DECK_KEYS)
-    # The cover is the play key; back and forth at either end of the
-    # bottom row, nearest the child.
-    assert (KEY["cover"], KEY["prev"], KEY["next"]) == (0, 3, 5)
+    # The cover is the play key; the bottom row, nearest the child, has
+    # back and forth with the page number between them.
+    assert (KEY["cover"], KEY["prev"], KEY["page"], KEY["next"]) == (0, 3, 4, 5)
 
 
 def test_papirus_hat_present(tmp_path):
