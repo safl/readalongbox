@@ -844,12 +844,12 @@ def test_deck_panel_pulses_the_cover_while_a_book_waits(deck_panel, monkeypatch,
         deck_panel.show(waiting, book, 0)
     assert set(deck_panel.writes) == {KEY["cover"]}
     assert len(deck_panel.writes) >= readalongbox.DECK_PULSE_STEPS - 1
-    scales = {deck_panel._shown[KEY["cover"]][4]}
+    zooms = {deck_panel._shown[KEY["cover"]][4]}
     for _ in range(readalongbox.DECK_PULSE_STEPS):
         now[0] += step
         deck_panel.show(waiting, book, 0)
-        scales.add(deck_panel._shown[KEY["cover"]][4])
-    assert min(scales) == readalongbox.DECK_COVER_REST and max(scales) == 1.0
+        zooms.add(deck_panel._shown[KEY["cover"]][4])
+    assert min(zooms) == 1.0 and max(zooms) == readalongbox.DECK_COVER_ZOOM
     deck_panel.show(PLAYING, book, 0)
     assert deck_panel._shown[KEY["cover"]][4] == 1.0  # still while playing
 
@@ -866,18 +866,24 @@ def test_deck_cover_badge_says_play_while_waiting_and_pause_while_playing(
 
 
 def test_deck_cover_image_draws_the_badge_and_the_breath(tmp_path):
-    path = _book_with_cover(tmp_path).cover
+    from PIL import Image, ImageChops
+    # A cover with its top tenth red, where the title would be, on blue.
+    path = tmp_path / "cover.png"
+    cover = Image.new("RGB", (100, 100), (0, 0, 255))
+    cover.paste((255, 0, 0), (0, 0, 100, 10))
+    cover.save(path)
     plain = readalongbox.deck_cover_image(path, 80)
     play = readalongbox.deck_cover_image(path, 80, badge="play")
     pause = readalongbox.deck_cover_image(path, 80, badge="pause")
-    small = readalongbox.deck_cover_image(path, 80, scale=readalongbox.DECK_COVER_REST)
+    zoomed = readalongbox.deck_cover_image(path, 80, zoom=readalongbox.DECK_COVER_ZOOM)
     assert _differ(plain, play) and _differ(play, pause)
     # The badge sits in the bottom-right corner only.
-    from PIL import ImageChops
     left, top, _r, _b = ImageChops.difference(plain, play).getbbox()
     assert left >= 40 and top >= 40
-    # The cover shrinks to black edges at the bottom of a breath.
-    assert small.getpixel((2, 40)) == (0, 0, 0) and plain.getpixel((2, 40)) != (0, 0, 0)
+    # Zoomed into the top, the red top grows from 8 rows of the key to 12.
+    red = lambda img, y: img.getpixel((40, y))[0] > 200  # noqa: E731
+    assert red(plain, 6) and not red(plain, 10)
+    assert red(zoomed, 10) and not red(zoomed, 15)
 
 
 def test_deck_pulse_rises_and_falls():

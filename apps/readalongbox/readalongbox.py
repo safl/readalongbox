@@ -616,11 +616,13 @@ DECK_BOOK_COLOR = (240, 150, 50)
 DECK_VOLUME_COLOR = (30, 170, 200)
 # The brightness of a grayed-out key, which a child should still see is there.
 DECK_GRAY_LEVEL = 0.45
-# One breath of the cover key that invites a press, and the faces per breath.
-DECK_PULSE_SECS = 1.6
-DECK_PULSE_STEPS = 12
-# The cover's size, as a share of its key, at the bottom of a breath.
-DECK_COVER_REST = 0.8
+# One breath of the cover key that invites a press, and the faces per breath:
+# 20 a second, within the 30 frames a second of the main loop.
+DECK_PULSE_SECS = 2.0
+DECK_PULSE_STEPS = 40
+# How far the cover key zooms into the top of the cover, where the title
+# is, at the top of a breath.
+DECK_COVER_ZOOM = 1.6
 
 
 def deck_pulse(now: float) -> float:
@@ -724,31 +726,36 @@ def deck_key_image(icon: str, color: tuple, size: int, held: bool = False, glow:
     return img.resize((size, size), Image.LANCZOS)
 
 
-@functools.lru_cache(maxsize=64)
+@functools.lru_cache(maxsize=4)
+def _deck_cover_source(path: Path, size: int):
+    """The cover cut square at the size of the key's deepest zoom, decoded
+    once rather than for each step of a breath."""
+    side = round(size * DECK_COVER_ZOOM)
+    return ImageOps.fit(Image.open(path).convert("RGB"), (side, side), Image.LANCZOS)
+
+
+@functools.lru_cache(maxsize=128)
 def deck_cover_image(path: Path | None, size: int, held: bool = False,
-                     badge: str | None = None, scale: float = 1.0):
+                     badge: str | None = None, zoom: float = 1.0):
     """The cover key's face: the book's cover filling the key, or
-    ``deck_book_image`` for a book without one, shrunk to ``scale`` of the
-    key about its centre, darkened while ``held``, and with ``badge``,
-    "play" or "pause", in a green disc in the bottom-right corner. Cached,
-    since a waiting book's breath cycles through DECK_PULSE_STEPS scales."""
+    ``deck_book_image`` for a book without one, magnified ``zoom`` times
+    towards the middle of its top edge, darkened while ``held``, and with
+    ``badge``, "play" or "pause", in a green disc in the bottom-right
+    corner. Cached, since a waiting book's breath cycles through
+    DECK_PULSE_STEPS zooms."""
     img = None
     if path is not None:
         try:
-            img = _rounded(ImageOps.fit(Image.open(path).convert("RGB"), (size, size),
-                                        Image.LANCZOS))
+            big = max(size, round(size * zoom))
+            img = _deck_cover_source(path, size).resize((big, big), Image.LANCZOS)
+            left = (big - size) // 2
+            img = _rounded(img.crop((left, 0, left + size, size)))
         except Exception as e:  # Pillow raises more than OSError
             print(f"[deck] {path}: {e}", flush=True)
     if img is None:
         img = deck_book_image(size)
     if held:
         img = img.point(lambda v: v * 6 // 10)
-    if scale < 1.0:
-        small = max(1, round(size * scale))
-        out = Image.new("RGB", (size, size), "black")
-        out.paste(img.resize((small, small), Image.LANCZOS),
-                  ((size - small) // 2, (size - small) // 2))
-        img = out
     if badge is None:
         return img
     s = size * DECK_SUPERSAMPLE
@@ -953,12 +960,12 @@ class StreamDeckPanel:
                 pass
             elif name == "cover":
                 # The cover plays and pauses; while the book waits for play
-                # it breathes, from DECK_COVER_REST of the key to all of it.
+                # it zooms into the top of the cover and out again.
                 badge = {"on": "pause", "blink": "play"}.get(states["play"])
-                scale = 1.0
+                zoom = 1.0
                 if states["play"] == "blink" and not held:
-                    scale = round(DECK_COVER_REST + (1 - DECK_COVER_REST) * glow, 3)
-                want = (name, book.cover, held, badge, scale)
+                    zoom = round(1 + (DECK_COVER_ZOOM - 1) * glow, 3)
+                want = (name, book.cover, held, badge, zoom)
             elif name in ("quieter", "louder"):
                 want = ("volume", name, held)
                 if volume == (0 if name == "quieter" else len(VOLUME_DB) - 1):
