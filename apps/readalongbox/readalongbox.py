@@ -592,7 +592,7 @@ class ButtonPanel:
 # for a child of three: the book's cover, quieter and louder on the top
 # row, and play alone in the middle of the bottom row, nearest the child.
 # The keys left out stay black. Paging and stop are on the keyboard.
-DECK_KEYS = {0: "cover", 1: "quieter", 2: "louder", 3: "prev", 4: "play", 5: "next"}
+DECK_KEYS = {0: "cover", 1: "quieter", 2: "louder", 3: "prev", 5: "next"}
 DECK_KEY_COUNT = 6
 DECK_FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 ICON_COLORS = {"play": (80, 200, 120), "prev": (90, 160, 255),
@@ -616,13 +616,15 @@ DECK_BOOK_COLOR = (240, 150, 50)
 DECK_VOLUME_COLOR = (30, 170, 200)
 # The brightness of a grayed-out key, which a child should still see is there.
 DECK_GRAY_LEVEL = 0.45
-# One breath of the play key that invites a press, and the faces per breath.
+# One breath of the cover key that invites a press, and the faces per breath.
 DECK_PULSE_SECS = 1.6
 DECK_PULSE_STEPS = 12
+# The cover's size, as a share of its key, at the bottom of a breath.
+DECK_COVER_REST = 0.8
 
 
 def deck_pulse(now: float) -> float:
-    """How far into its breath, 0 to 1 and back, the inviting play key is,
+    """How far into its breath, 0 to 1 and back, the inviting cover key is,
     in DECK_PULSE_STEPS steps, so that the faces can be cached."""
     step = int(now / DECK_PULSE_SECS * DECK_PULSE_STEPS) % DECK_PULSE_STEPS
     return round((1 - math.cos(2 * math.pi * step / DECK_PULSE_STEPS)) / 2, 3)
@@ -697,8 +699,8 @@ def deck_key_image(icon: str, color: tuple, size: int, held: bool = False, glow:
     """A Stream Deck key face: the symbol in white on a glossy tile of
     ``color``, or in grey on a flat dark tile when ``color`` is ICON_OFF;
     ``held`` draws the tile pressed in, and ``glow``, 0 to 1, brightens the
-    tile and grows the symbol, a step of the play key's breath. Cached,
-    since the breath cycles through DECK_PULSE_STEPS faces."""
+    tile and grows the symbol, a step of a breath (``deck_pulse``). Cached,
+    since a breath cycles through DECK_PULSE_STEPS faces."""
     s = size * DECK_SUPERSAMPLE
     lit = color != ICON_OFF
     if not lit:
@@ -720,6 +722,51 @@ def deck_key_image(icon: str, color: tuple, size: int, held: bool = False, glow:
         _drop_shadow(img, shape, s, 0.55)
     img.paste(fill, mask=shape)
     return img.resize((size, size), Image.LANCZOS)
+
+
+@functools.lru_cache(maxsize=64)
+def deck_cover_image(path: Path | None, size: int, held: bool = False,
+                     badge: str | None = None, scale: float = 1.0):
+    """The cover key's face: the book's cover filling the key, or
+    ``deck_book_image`` for a book without one, shrunk to ``scale`` of the
+    key about its centre, darkened while ``held``, and with ``badge``,
+    "play" or "pause", in a green disc in the bottom-right corner. Cached,
+    since a waiting book's breath cycles through DECK_PULSE_STEPS scales."""
+    img = None
+    if path is not None:
+        try:
+            img = _rounded(ImageOps.fit(Image.open(path).convert("RGB"), (size, size),
+                                        Image.LANCZOS))
+        except Exception as e:  # Pillow raises more than OSError
+            print(f"[deck] {path}: {e}", flush=True)
+    if img is None:
+        img = deck_book_image(size)
+    if held:
+        img = img.point(lambda v: v * 6 // 10)
+    if scale < 1.0:
+        small = max(1, round(size * scale))
+        out = Image.new("RGB", (size, size), "black")
+        out.paste(img.resize((small, small), Image.LANCZOS),
+                  ((size - small) // 2, (size - small) // 2))
+        img = out
+    if badge is None:
+        return img
+    s = size * DECK_SUPERSAMPLE
+    disc = (0.55 * s, 0.55 * s, 0.95 * s, 0.95 * s)
+    shape = Image.new("L", (s, s), 0)
+    ImageDraw.Draw(shape).ellipse(disc, fill=255)
+    symbol = Image.new("L", (s, s), 0)
+    # Into the disc's centre at 0.75, scaled to fit inside it.
+    _draw_symbol(ImageDraw.Draw(symbol), badge, s, 255, round(s * 0.012),
+                 dx=0.25 * s, dy=0.25 * s, scale=0.36)
+    layer = Image.new("RGB", (s, s), "black")
+    ImageDraw.Draw(layer).ellipse(disc, fill=ICON_COLORS["play"], outline=(255, 255, 255),
+                                  width=round(s * 0.022))
+    layer.paste((255, 255, 255), mask=symbol)
+    small_shape = shape.resize((size, size), Image.LANCZOS)
+    img = img.copy()
+    img.paste(layer.resize((size, size), Image.LANCZOS), mask=small_shape)
+    return img
 
 
 @functools.lru_cache(maxsize=4)
@@ -806,8 +853,8 @@ def deck_icon(name: str, state: str, blink_on: bool) -> tuple[str, tuple]:
 class StreamDeckPanel:
     """A Stream Deck as a child's control panel, laid out by DECK_KEYS.
     Without a book every key is black; with one, the keys that do
-    something show it, and only those react. The cover plays as the play
-    key does. Key presses arrive on the library's reader thread and are
+    something show it, and only those react. The cover is the play and
+    pause key, with a badge saying which. Key presses arrive on the library's reader thread and are
     queued for the main loop. A deck plugged in later is found within
     RETRY_SECONDS; one unplugged is dropped and looked for again."""
 
@@ -905,15 +952,17 @@ class StreamDeckPanel:
             if book is None or name is None:
                 pass
             elif name == "cover":
-                want = (name, book.cover, held)
+                # The cover plays and pauses; while the book waits for play
+                # it breathes, from DECK_COVER_REST of the key to all of it.
+                badge = {"on": "pause", "blink": "play"}.get(states["play"])
+                scale = 1.0
+                if states["play"] == "blink" and not held:
+                    scale = round(DECK_COVER_REST + (1 - DECK_COVER_REST) * glow, 3)
+                want = (name, book.cover, held, badge, scale)
             elif name in ("quieter", "louder"):
                 want = ("volume", name, held)
                 if volume == (0 if name == "quieter" else len(VOLUME_DB) - 1):
                     want = ("gray", ("volume", name, False))
-            elif name == "play" and states["play"] != "off":
-                icon, color = deck_icon(name, states[name], True)
-                pulse = glow if states[name] == "blink" and not held else 0.0
-                want = (name, icon, color, held, pulse)
             elif name in ("prev", "next") and states[name] != "off" and book.page_count > 1:
                 want = (name, name, ICON_COLORS[name], held, 0.0)
                 if name == "next" and page + 1 >= book.page_count:
@@ -929,17 +978,7 @@ class StreamDeckPanel:
         if name == "gray":
             return deck_grayed(self._render(rest[0]))
         if name == "cover":
-            path, held = rest
-            img = None
-            if path is not None:
-                try:
-                    img = _rounded(ImageOps.fit(Image.open(path).convert("RGB"),
-                                                (size, size), Image.LANCZOS))
-                except Exception as e:  # Pillow raises more than OSError
-                    print(f"[deck] {path}: {e}", flush=True)
-            if img is None:
-                img = deck_book_image(size)
-            return img.point(lambda v: v * 6 // 10) if held else img
+            return deck_cover_image(rest[0], size, *rest[1:])
         if name == "volume":
             return deck_volume_image(rest[0], size, rest[1])
         icon, color, held, glow = rest
@@ -1870,7 +1909,7 @@ class Readalongbox:
 
     def _draw_play_invite(self):
         """Dims the page under a play symbol that breathes with the deck's
-        play key, while the book waits for a press of play."""
+        cover key, while the book waits for a press of play."""
         w, h = self.size
         r = self.renderer
         r.draw_blend_mode = pygame.BLENDMODE_BLEND

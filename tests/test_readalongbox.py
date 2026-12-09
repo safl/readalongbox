@@ -776,7 +776,8 @@ def test_deck_panel_draws_only_changes(deck_panel, tmp_path):
     assert deck_panel._shown[KEY["louder"]][0] == "gray"
     deck_panel.writes.clear()
     deck_panel.show(readalongbox.led_states(False, False, False), None, 0)
-    assert sorted(deck_panel.writes) == ALL_KEYS  # all black without a book
+    # All black without a book; the key without a control already was.
+    assert sorted(deck_panel.writes) == sorted(readalongbox.DECK_KEYS)
 
 
 def test_deck_panel_has_no_prev_and_next_in_a_book_of_one_chapter(deck_panel, tmp_path):
@@ -802,9 +803,9 @@ def test_deck_panel_queues_the_keys_that_show_something(deck_panel, tmp_path):
     seen = []
     while not deck_panel.presses_seen.empty():
         seen.append(deck_panel.presses_seen.get_nowait())
-    # The cover plays as the play key does; quieter is grayed out at the
-    # quietest and does nothing.
-    assert seen == ["play", "louder", "prev", "play", "next"]
+    # The cover is the play key; quieter is grayed out at the quietest and
+    # does nothing, and so does the key without a control.
+    assert seen == ["play", "louder", "prev", "next"]
     assert deck_panel._shown[KEY["quieter"]][0] == "gray"
 
 
@@ -819,7 +820,7 @@ def test_deck_grayed_is_gray_and_darker(deck_panel):
 def test_deck_panel_draws_a_held_key_pressed_in(deck_panel, tmp_path):
     book = _book_with_cover(tmp_path)
     deck_panel.show(PLAYING, book, 0)
-    for name in ("play", "cover", "louder"):
+    for name in ("cover", "louder"):
         deck_panel.writes.clear()
         deck_panel._on_key(deck_panel.deck, KEY[name], True)
         deck_panel.show(PLAYING, book, 0)
@@ -828,7 +829,7 @@ def test_deck_panel_draws_a_held_key_pressed_in(deck_panel, tmp_path):
         assert deck_panel.writes == [KEY[name], KEY[name]]
 
 
-def test_deck_panel_pulses_the_play_key_while_a_book_waits(deck_panel, monkeypatch, tmp_path):
+def test_deck_panel_pulses_the_cover_while_a_book_waits(deck_panel, monkeypatch, tmp_path):
     book = _book_with_cover(tmp_path)
     waiting = readalongbox.led_states(True, True, False)
     now = [100.0]
@@ -841,8 +842,42 @@ def test_deck_panel_pulses_the_play_key_while_a_book_waits(deck_panel, monkeypat
     for _ in range(readalongbox.DECK_PULSE_STEPS):
         now[0] += step
         deck_panel.show(waiting, book, 0)
-    assert set(deck_panel.writes) == {KEY["play"]}
+    assert set(deck_panel.writes) == {KEY["cover"]}
     assert len(deck_panel.writes) >= readalongbox.DECK_PULSE_STEPS - 1
+    scales = {deck_panel._shown[KEY["cover"]][4]}
+    for _ in range(readalongbox.DECK_PULSE_STEPS):
+        now[0] += step
+        deck_panel.show(waiting, book, 0)
+        scales.add(deck_panel._shown[KEY["cover"]][4])
+    assert min(scales) == readalongbox.DECK_COVER_REST and max(scales) == 1.0
+    deck_panel.show(PLAYING, book, 0)
+    assert deck_panel._shown[KEY["cover"]][4] == 1.0  # still while playing
+
+
+def test_deck_cover_badge_says_play_while_waiting_and_pause_while_playing(
+        deck_panel, tmp_path):
+    book = _book_with_cover(tmp_path)
+    deck_panel.show(readalongbox.led_states(True, True, False), book, 0)
+    assert deck_panel._shown[KEY["cover"]][3] == "play"
+    deck_panel.show(PLAYING, book, 0)
+    assert deck_panel._shown[KEY["cover"]][3] == "pause"
+    deck_panel.show(readalongbox.led_states(True, False, True), book, 0)
+    assert deck_panel._shown[KEY["cover"]][3] is None  # finished
+
+
+def test_deck_cover_image_draws_the_badge_and_the_breath(tmp_path):
+    path = _book_with_cover(tmp_path).cover
+    plain = readalongbox.deck_cover_image(path, 80)
+    play = readalongbox.deck_cover_image(path, 80, badge="play")
+    pause = readalongbox.deck_cover_image(path, 80, badge="pause")
+    small = readalongbox.deck_cover_image(path, 80, scale=readalongbox.DECK_COVER_REST)
+    assert _differ(plain, play) and _differ(play, pause)
+    # The badge sits in the bottom-right corner only.
+    from PIL import ImageChops
+    left, top, _r, _b = ImageChops.difference(plain, play).getbbox()
+    assert left >= 40 and top >= 40
+    # The cover shrinks to black edges at the bottom of a breath.
+    assert small.getpixel((2, 40)) == (0, 0, 0) and plain.getpixel((2, 40)) != (0, 0, 0)
 
 
 def test_deck_pulse_rises_and_falls():
@@ -943,12 +978,11 @@ def test_deck_panel_closes_a_deck_it_cannot_set_up(monkeypatch):
 
 
 def test_deck_layout_fits_the_mini():
-    assert set(readalongbox.DECK_KEYS.values()) == {
-        "cover", "quieter", "louder", "prev", "play", "next"}
+    assert set(readalongbox.DECK_KEYS.values()) == {"cover", "quieter", "louder", "prev", "next"}
     assert all(0 <= key < readalongbox.DECK_KEY_COUNT for key in readalongbox.DECK_KEYS)
-    # Play in the middle of the bottom row, nearest the child, between
-    # back and forth.
-    assert (KEY["prev"], KEY["play"], KEY["next"]) == (3, 4, 5)
+    # The cover is the play key; back and forth at either end of the
+    # bottom row, nearest the child.
+    assert (KEY["cover"], KEY["prev"], KEY["next"]) == (0, 3, 5)
 
 
 def test_papirus_hat_present(tmp_path):
