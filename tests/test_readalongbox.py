@@ -989,11 +989,11 @@ def test_deck_panel_closes_a_deck_it_cannot_set_up(monkeypatch):
 def test_deck_layout_fits_the_mini():
     keys = readalongbox.DECK_KEYS
     assert sorted(keys) == ALL_KEYS
-    # The cover on the four keys on the left, its bottom two previous and
-    # next; play and the page number on the right.
-    assert sorted(readalongbox.DECK_COVER_KEYS) == [0, 1, 3, 4]
-    assert [keys[k] for k in (0, 1, 3, 4)] == ["cover", "cover", "prev", "next"]
-    assert (keys[2], keys[5]) == ("play", "page")
+    # Play and the page number on the left; the cover on the four keys on
+    # the right, its bottom two previous and next.
+    assert (keys[0], keys[3]) == ("play", "page")
+    assert sorted(readalongbox.DECK_COVER_KEYS) == [1, 2, 4, 5]
+    assert [keys[k] for k in (1, 2, 4, 5)] == ["cover", "cover", "prev", "next"]
 
 
 def test_papirus_hat_present(tmp_path):

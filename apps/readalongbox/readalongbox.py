@@ -589,16 +589,16 @@ class ButtonPanel:
 
 
 # Stream Deck Mini keys, numbered from the top left, row by row, laid out
-# for a child of three: the book's cover across the four keys on the left,
-# play and pause on the top right and the page or chapter below it. The
+# for a child of three: play and pause on the top left, the page or chapter
+# below it, and the book's cover across the four keys on the right. The
 # cover's top two keys play and pause, and its bottom two are previous and
 # next, marked in their outer corners, in a book of more than one page or
 # chapter; otherwise they play and pause too. Volume is the speaker's knob,
 # and stop is on the keyboard.
-DECK_KEYS = {0: "cover", 1: "cover", 2: "play", 3: "prev", 4: "next", 5: "page"}
+DECK_KEYS = {0: "play", 1: "cover", 2: "cover", 3: "page", 4: "prev", 5: "next"}
 DECK_KEY_COUNT = 6
 # The column and row of each cover key's part of the cover.
-DECK_COVER_KEYS = {0: (0, 0), 1: (1, 0), 3: (0, 1), 4: (1, 1)}
+DECK_COVER_KEYS = {1: (0, 0), 2: (1, 0), 4: (0, 1), 5: (1, 1)}
 # The gap between two keys of the Mini as a share of a key, 22 pixels of 80,
 # estimated by eye: the part of the cover behind it is not shown, so that
 # the picture lines up across the keys.
