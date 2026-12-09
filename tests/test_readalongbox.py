@@ -853,7 +853,8 @@ def test_deck_panel_pulses_the_cover_while_a_book_waits(deck_panel, monkeypatch,
         now[0] += step
         deck_panel.show(waiting, book, 0)
         zooms.add(deck_panel._shown[KEY["cover"]][4])
-    assert min(zooms) == 1.0 and max(zooms) == readalongbox.DECK_COVER_ZOOM
+    assert min(zooms) == readalongbox.DECK_COVER_REST
+    assert max(zooms) == readalongbox.DECK_COVER_ZOOM
     deck_panel.show(PLAYING, book, 0)
     assert deck_panel._shown[KEY["cover"]][4] == 1.0  # still while playing
 
@@ -880,6 +881,7 @@ def test_deck_cover_image_draws_the_badge_and_the_breath(tmp_path):
     play = readalongbox.deck_cover_image(path, 80, badge="play")
     pause = readalongbox.deck_cover_image(path, 80, badge="pause")
     zoomed = readalongbox.deck_cover_image(path, 80, zoom=readalongbox.DECK_COVER_ZOOM)
+    small = readalongbox.deck_cover_image(path, 80, zoom=readalongbox.DECK_COVER_REST)
     assert _differ(plain, play) and _differ(play, pause)
     # The badge sits in the bottom-right corner only.
     left, top, _r, _b = ImageChops.difference(plain, play).getbbox()
@@ -888,6 +890,8 @@ def test_deck_cover_image_draws_the_badge_and_the_breath(tmp_path):
     red = lambda img, y: img.getpixel((40, y))[0] > 200  # noqa: E731
     assert red(plain, 6) and not red(plain, 10)
     assert red(zoomed, 10) and not red(zoomed, 15)
+    # Zoomed out, the whole cover shrinks inside a black border.
+    assert small.getpixel((2, 40)) == (0, 0, 0) and plain.getpixel((2, 40)) != (0, 0, 0)
 
 
 def test_deck_pulse_rises_and_falls():

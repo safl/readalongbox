@@ -620,8 +620,10 @@ DECK_GRAY_LEVEL = 0.45
 # 20 a second, within the 30 frames a second of the main loop.
 DECK_PULSE_SECS = 2.0
 DECK_PULSE_STEPS = 40
-# How far the cover key zooms into the top of the cover, where the title
-# is, at the top of a breath.
+# The cover key's breath: from the whole cover shrunk to DECK_COVER_REST of
+# the key, in a black border, to DECK_COVER_ZOOM times into the top of the
+# cover, where the title is.
+DECK_COVER_REST = 0.85
 DECK_COVER_ZOOM = 1.6
 
 
@@ -739,7 +741,8 @@ def deck_cover_image(path: Path | None, size: int, held: bool = False,
                      badge: str | None = None, zoom: float = 1.0):
     """The cover key's face: the book's cover filling the key, or
     ``deck_book_image`` for a book without one, magnified ``zoom`` times
-    towards the middle of its top edge, darkened while ``held``, and with
+    towards the middle of its top edge, or shrunk to ``zoom`` of the key
+    about its centre when ``zoom`` is below 1, darkened while ``held``, and with
     ``badge``, "play" or "pause", in a green disc in the bottom-right
     corner. Cached, since a waiting book's breath cycles through
     DECK_PULSE_STEPS zooms."""
@@ -756,6 +759,12 @@ def deck_cover_image(path: Path | None, size: int, held: bool = False,
         img = deck_book_image(size)
     if held:
         img = img.point(lambda v: v * 6 // 10)
+    if zoom < 1.0:
+        small = max(1, round(size * zoom))
+        out = Image.new("RGB", (size, size), "black")
+        out.paste(img.resize((small, small), Image.LANCZOS),
+                  ((size - small) // 2, (size - small) // 2))
+        img = out
     if badge is None:
         return img
     s = size * DECK_SUPERSAMPLE
@@ -977,11 +986,11 @@ class StreamDeckPanel:
                 pass
             elif name == "cover":
                 # The cover plays and pauses; while the book waits for play
-                # it zooms into the top of the cover and out again.
+                # it breathes, from DECK_COVER_REST to DECK_COVER_ZOOM.
                 badge = {"on": "pause", "blink": "play"}.get(states["play"])
                 zoom = 1.0
                 if states["play"] == "blink" and not held:
-                    zoom = round(1 + (DECK_COVER_ZOOM - 1) * glow, 3)
+                    zoom = round(DECK_COVER_REST + (DECK_COVER_ZOOM - DECK_COVER_REST) * glow, 3)
                 want = (name, book.cover, held, badge, zoom)
             elif name in ("quieter", "louder"):
                 want = ("volume", name, held)
