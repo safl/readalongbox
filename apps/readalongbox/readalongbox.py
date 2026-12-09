@@ -414,9 +414,23 @@ def uid_from_response(data: list[int], sw1: int, sw2: int) -> str | None:
     return "".join(f"{b:02X}" for b in data)
 
 
+def tag_reader(found: list):
+    """The PC/SC reader to poll for tags, from the readers pcscd lists: the
+    first whose name says PICC, the contactless slot, else the first that
+    is not a SAM slot. The ACR1552 lists its SAM slot before its PICC
+    slot, and polling the SAM slot finds no tag."""
+    for reader in found:
+        if "PICC" in str(reader):
+            return reader
+    for reader in found:
+        if "SAM" not in str(reader):
+            return reader
+    return None
+
+
 class TagReader(threading.Thread):
-    """Poll the first PC/SC reader and queue the UID of each tag as it is
-    placed. A tag left on the reader is queued once."""
+    """Poll the contactless PC/SC reader (``tag_reader``) and queue the UID
+    of each tag as it is placed. A tag left on the reader is queued once."""
 
     POLL_SECONDS = 0.25
 
@@ -442,10 +456,10 @@ class TagReader(threading.Thread):
         except Exception as e:  # pcscd not running raises its own types
             self.status = f"no pcscd ({type(e).__name__})"
             return None
-        if not found:
+        reader = tag_reader(found)
+        if reader is None:
             self.status = "no reader"
             return None
-        reader = found[0]
         self.status = f"reader {reader}"
         try:
             conn = reader.createConnection()

@@ -526,9 +526,32 @@ def test_stop_closes_the_recording(tmp_path):
         pygame.mixer.quit()
 
 
+class _Named:
+    def __init__(self, name):
+        self.name = name
+
+    def __str__(self):
+        return self.name
+
+
 class _Reader:
     def createConnection(self):  # noqa: N802, pyscard's name
         raise RuntimeError("reader went away")
+
+
+@pytest.mark.parametrize("names, picked", [
+    # The ACR1552 lists its SAM slot first.
+    (["ACS ACR1552 1S CL Reader [ACR1552 1S CL Reader SAM] (RR620-043537) 00 00",
+      "ACS ACR1552 1S CL Reader [ACR1552 1S CL Reader PICC] (RR620-043537) 01 00"], 1),
+    (["ACS ACR122U PICC Interface 00 00"], 0),
+    (["Some Reader 00 00"], 0),
+    (["Some Reader [SAM] 00 00"], None),
+    ([], None),
+])
+def test_tag_reader_polls_the_contactless_slot(names, picked):
+    found = [_Named(n) for n in names]
+    reader = readalongbox.tag_reader(found)
+    assert reader is (None if picked is None else found[picked])
 
 
 def test_tag_reader_survives_a_reader_that_fails(monkeypatch):

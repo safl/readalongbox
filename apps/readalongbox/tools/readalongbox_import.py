@@ -405,14 +405,14 @@ def cmd_tag(args) -> int:
     except ImportError:
         print("pyscard is not installed (pip install pyscard)", file=sys.stderr)
         return 1
-    found = readers()
-    if not found:
+    reader = readalongbox.tag_reader(readers())
+    if reader is None:
         print("no PC/SC reader found; is pcscd running?", file=sys.stderr)
         return 1
-    print(f"place a tag on {found[0]}", file=sys.stderr)
+    print(f"place a tag on {reader}", file=sys.stderr)
     deadline = time.monotonic() + args.timeout
     while time.monotonic() < deadline:
-        conn = found[0].createConnection()
+        conn = reader.createConnection()
         try:
             conn.connect()
             uid = readalongbox.uid_from_response(*conn.transmit(readalongbox.GET_UID_APDU))
