@@ -7,9 +7,10 @@
 
 The page-turn chime is the same recording each time it sounds on a tape,
 so one copy of it, cut from the recording with ``chime``, finds the rest:
-``book`` correlates its spectrogram against the whole recording, writes the
-onset of each match as a page turn, transcodes the audio to Ogg Vorbis,
-scales any page scans to 1080 lines, and checks the result loads.
+``book`` transcodes the recording to Ogg Vorbis, cutting where the player
+was stopped before and after the side, correlates the chime's spectrogram
+against the result, writes the onset of each match as a page turn, scales
+any page scans to 1080 lines, and checks the result loads.
 ``audiobook`` writes a tape as an audiobook: its sides, one recording or
 several in the order given, joined into one, with the stretches where the
 player was stopped cut out, and chapters at the pauses between songs, at
@@ -38,6 +39,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -228,8 +230,8 @@ def encode(sources: list[Path], out: Path, cut_stops: bool = False):
     """Join ``sources`` into one mono Ogg Vorbis file at LOUDNESS, with
     rumble below 40 Hz removed. ``cut_stops`` removes where the player was
     stopped, at either end and where the tape was turned over, leaving one
-    second of silence between the sides; it would move a read-along book's
-    page turns, so only audiobooks use it.
+    second of silence between the sides. A time in ``sources`` is then
+    not the same time in ``out``.
 
     loudnorm runs twice: the first pass measures, and the second applies
     one gain to the whole recording, so the quiet and loud passages of a
@@ -304,28 +306,34 @@ def cmd_turns(args) -> int:
 
 
 def cmd_book(args) -> int:
-    if args.turns is not None:
-        turns = [float(t) for t in args.turns.split(",") if t.strip()]
-    elif args.chime is not None:
-        turns = detect_turns(decode(args.audio), decode(args.chime),
-                             threshold=args.threshold, min_gap=args.min_gap)
-    else:
+    if args.turns is None and args.chime is None:
         print("give --chime to detect the turns, or --turns", file=sys.stderr)
         return 2
-
     pages = []
     if args.pages:
         pages = sorted((p for p in args.pages.iterdir()
                         if p.suffix.lower() in readalongbox.IMAGE_EXTS), key=natural_key)
-        if len(pages) != len(turns) + 1:
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # The turns are found in the encoded recording, whose times the box
+        # plays by, after the leader and the end were cut.
+        audio = Path(tmp) / "audio.ogg"
+        encode([args.audio], audio, cut_stops=True)
+        if args.turns is not None:
+            turns = [float(t) for t in args.turns.split(",") if t.strip()]
+        else:
+            turns = detect_turns(decode(audio), decode(args.chime),
+                                 threshold=args.threshold, min_gap=args.min_gap)
+        if pages and len(pages) != len(turns) + 1:
             print(f"{len(pages)} page images but {len(turns)} turns found "
                   f"({', '.join(f'{t:.2f}' for t in turns)}). Adjust --threshold "
                   "or give --turns.", file=sys.stderr)
             return 1
+        out = args.out
+        out.mkdir(parents=True, exist_ok=True)
+        # Content only: copying the timestamps failed on WSL's drvfs.
+        shutil.copyfile(audio, out / "audio.ogg")
 
-    out = args.out
-    out.mkdir(parents=True, exist_ok=True)
-    encode([args.audio], out / "audio.ogg")
     book: dict = {"title": args.title, "audio": "audio.ogg", "turns": turns}
     scale = ["-vf", "scale=-2:'min(1080,ih)'", "-q:v", "3"]
     if args.cover:
@@ -447,7 +455,8 @@ def main(argv=None) -> int:
     p.add_argument("--audio", type=Path, required=True, help="the tape side recording")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--chime", type=Path, help="reference chime, from the chime command")
-    p.add_argument("--turns", help="comma-separated seconds, instead of --chime")
+    p.add_argument("--turns", help="comma-separated seconds in the book's audio, "
+                   "after the stops are cut, instead of --chime")
     p.add_argument("--pages", type=Path, help="directory of page scans, in name order")
     p.add_argument("--cover", type=Path, help="cover image; else the first page scan")
     p.add_argument("--tag", action="append", help="RFID tag UID; repeat for more tags")

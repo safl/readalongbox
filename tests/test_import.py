@@ -100,6 +100,25 @@ def test_book_end_to_end(tmp_path):
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+def test_book_cuts_the_stops_and_finds_the_turns_after_the_cut(tmp_path):
+    raw = tmp_path / "raw"
+    demo.main([str(raw)])
+    chime = raw / "chime.wav"
+    assert imp.main(["chime", str(raw / "side-a.wav"), "6.0", "6.9", str(chime)]) == 0
+    sr = 44100  # the demo's rate, so the chime cut from side-a.wav matches
+    stopped = np.zeros(8 * sr, dtype=np.float32)
+    # The player stopped on the leader tape before the side and after it.
+    demo.write_wav(tmp_path / "tape.wav",
+                   np.concatenate([stopped, demo.synth_recording(sr), stopped]), sr)
+    out = tmp_path / "book"
+    assert imp.main(["book", "--title", "Demo", "--audio", str(tmp_path / "tape.wav"),
+                     "--chime", str(chime), "--out", str(out)]) == 0
+    book = readalongbox.load_book(out)
+    assert np.allclose(book.turns, demo.DEMO_TURNS, atol=2 * FRAME_SECONDS)
+    assert imp.duration(out / "audio.ogg") == pytest.approx(demo.DEMO_SECONDS, abs=0.1)
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="needs ffmpeg")
 def test_book_refuses_page_count_mismatch(tmp_path):
     raw = tmp_path / "raw"
     demo.main([str(raw)])
