@@ -614,6 +614,8 @@ ICON_SHAPES = {
 DECK_SUPERSAMPLE = 4
 DECK_BOOK_COLOR = (240, 150, 50)
 DECK_VOLUME_COLOR = (30, 170, 200)
+# The brightness of a grayed-out key, which a child should still see is there.
+DECK_GRAY_LEVEL = 0.45
 # One breath of the play key that invites a press, and the faces per breath.
 DECK_PULSE_SECS = 1.6
 DECK_PULSE_STEPS = 12
@@ -873,7 +875,8 @@ class StreamDeckPanel:
             self.close()
             return
         wants = self._wants(states, book, page, volume)
-        self._active = {DECK_KEYS[key] for key, want in wants.items() if want[0] != "blank"}
+        self._active = {DECK_KEYS[key] for key, want in wants.items()
+                        if want[0] not in ("blank", "gray")}
         for key, want in wants.items():
             if self._shown.get(key) == want:
                 continue
@@ -889,8 +892,10 @@ class StreamDeckPanel:
     def _wants(self, states: dict[str, str], book: Book | None, page: int,
                volume: int) -> dict:
         """What each key shows, as the arguments of its face: ("blank",)
-        for a key that does nothing now. Previous and next show only in a
-        book with pages or chapters, and next not on the last."""
+        for a key that does nothing in this book, and ("gray", face) for one
+        that does nothing until something changes: quieter and louder at
+        either end of VOLUME_DB, and next on the last page. Previous and
+        next show only in a book with pages or chapters."""
         glow = deck_pulse(time.monotonic())
         wants = {}
         for key in range(DECK_KEY_COUNT):
@@ -901,16 +906,18 @@ class StreamDeckPanel:
                 pass
             elif name == "cover":
                 want = (name, book.cover, held)
-            elif ((name == "quieter" and volume > 0)
-                  or (name == "louder" and volume < len(VOLUME_DB) - 1)):
+            elif name in ("quieter", "louder"):
                 want = ("volume", name, held)
+                if volume == (0 if name == "quieter" else len(VOLUME_DB) - 1):
+                    want = ("gray", ("volume", name, False))
             elif name == "play" and states["play"] != "off":
                 icon, color = deck_icon(name, states[name], True)
                 pulse = glow if states[name] == "blink" and not held else 0.0
                 want = (name, icon, color, held, pulse)
-            elif (name in ("prev", "next") and states[name] != "off" and book.page_count > 1
-                  and (name == "prev" or page + 1 < book.page_count)):
+            elif name in ("prev", "next") and states[name] != "off" and book.page_count > 1:
                 want = (name, name, ICON_COLORS[name], held, 0.0)
+                if name == "next" and page + 1 >= book.page_count:
+                    want = ("gray", (name, name, ICON_COLORS[name], False, 0.0))
             wants[key] = want
         return wants
 
@@ -919,6 +926,8 @@ class StreamDeckPanel:
         name, *rest = want
         if name == "blank":
             return PILHelper.create_image(self.deck)
+        if name == "gray":
+            return deck_grayed(self._render(rest[0]))
         if name == "cover":
             path, held = rest
             img = None
@@ -946,6 +955,13 @@ class StreamDeckPanel:
         self.deck = None
         self._active = set()
         self.status = "no deck"
+
+
+def deck_grayed(img):
+    """``img`` in gray at DECK_GRAY_LEVEL of its brightness, the face of a
+    key that does nothing until something changes."""
+    gray = ImageOps.grayscale(img).point(lambda v: round(v * DECK_GRAY_LEVEL))
+    return gray.convert("RGB")
 
 
 def _rounded(img):

@@ -768,15 +768,15 @@ def test_deck_panel_draws_only_changes(deck_panel, tmp_path):
     deck_panel.show(PLAYING, book, 1)  # the page number is not on the deck
     assert deck_panel.writes == []
     deck_panel.show(PLAYING, book, 2)
-    assert deck_panel.writes == [KEY["next"]]  # goes black on the last page
+    assert deck_panel.writes == [KEY["next"]]  # grayed out on the last page
+    assert deck_panel._shown[KEY["next"]][0] == "gray"
     deck_panel.writes.clear()
     deck_panel.show(PLAYING, book, 2, volume=len(readalongbox.VOLUME_DB) - 1)
-    assert deck_panel.writes == [KEY["louder"]]  # goes black at the loudest
+    assert deck_panel.writes == [KEY["louder"]]  # grayed out at the loudest
+    assert deck_panel._shown[KEY["louder"]][0] == "gray"
     deck_panel.writes.clear()
     deck_panel.show(readalongbox.led_states(False, False, False), None, 0)
-    # All black: louder and next already were.
-    assert sorted(deck_panel.writes) == sorted(
-        KEY[n] for n in ("cover", "quieter", "prev", "play"))
+    assert sorted(deck_panel.writes) == ALL_KEYS  # all black without a book
 
 
 def test_deck_panel_has_no_prev_and_next_in_a_book_of_one_chapter(deck_panel, tmp_path):
@@ -802,8 +802,18 @@ def test_deck_panel_queues_the_keys_that_show_something(deck_panel, tmp_path):
     seen = []
     while not deck_panel.presses_seen.empty():
         seen.append(deck_panel.presses_seen.get_nowait())
-    # The cover plays as the play key does; quieter is black at the quietest.
+    # The cover plays as the play key does; quieter is grayed out at the
+    # quietest and does nothing.
     assert seen == ["play", "louder", "prev", "play", "next"]
+    assert deck_panel._shown[KEY["quieter"]][0] == "gray"
+
+
+def test_deck_grayed_is_gray_and_darker(deck_panel):
+    face = deck_panel._render(("volume", "louder", False))
+    gray = deck_panel._render(("gray", ("volume", "louder", False)))
+    r, g, b = gray.split()
+    assert r.tobytes() == g.tobytes() == b.tobytes()
+    assert max(gray.convert("L").tobytes()) < max(face.convert("L").tobytes())
 
 
 def test_deck_panel_draws_a_held_key_pressed_in(deck_panel, tmp_path):
