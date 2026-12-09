@@ -773,58 +773,53 @@ def test_deck_panel_draws_only_changes(deck_panel, tmp_path):
     deck_panel.show(PLAYING, book, 2)
     # Next is grayed out on the last page.
     assert sorted(deck_panel.writes) == sorted([KEY["next"], KEY["page"]])
-    assert deck_panel._shown[KEY["next"]][0] == "gray"
-    deck_panel.writes.clear()
-    deck_panel.show(PLAYING, book, 2, volume=len(readalongbox.VOLUME_DB) - 1)
-    assert deck_panel.writes == [KEY["louder"]]  # grayed out at the loudest
-    assert deck_panel._shown[KEY["louder"]][0] == "gray"
+    assert deck_panel._shown[KEY["next"]][5] is False
     deck_panel.writes.clear()
     deck_panel.show(readalongbox.led_states(False, False, False), None, 0)
     assert sorted(deck_panel.writes) == ALL_KEYS  # all black without a book
 
 
-def test_deck_panel_has_no_prev_and_next_in_a_book_of_one_chapter(deck_panel, tmp_path):
-    import dataclasses
-    book = dataclasses.replace(_book_with_cover(tmp_path), turns=(), audiobook=True)
-    deck_panel.show(PLAYING, book, 0)
-    assert deck_panel._shown[KEY["prev"]] == deck_panel._shown[KEY["next"]] == ("blank",)
-    assert deck_panel._shown[KEY["page"]] == ("blank",)
-
-
-def test_deck_panel_is_black_and_ignores_keys_without_a_book(deck_panel):
-    deck_panel.show(readalongbox.led_states(False, False, False), None, 0)
-    for key in ALL_KEYS:
-        deck_panel._on_key(deck_panel.deck, key, True)
-    assert deck_panel.presses_seen.empty()
-
-
-def test_deck_panel_queues_the_keys_that_show_something(deck_panel, tmp_path):
-    book = _book_with_cover(tmp_path)
-    deck_panel.show(readalongbox.led_states(True, True, False), book, 0, volume=0)
+def _pressed(deck_panel):
+    """The button names queued by pressing and releasing every key."""
     for key in ALL_KEYS:
         deck_panel._on_key(deck_panel.deck, key, True)
         deck_panel._on_key(deck_panel.deck, key, False)
     seen = []
     while not deck_panel.presses_seen.empty():
         seen.append(deck_panel.presses_seen.get_nowait())
-    # The cover is the play key; quieter is grayed out at the quietest and
-    # does nothing, and the page number is not a key to press.
-    assert seen == ["play", "louder", "prev", "next"]
-    assert deck_panel._shown[KEY["quieter"]][0] == "gray"
+    return seen
 
 
-def test_deck_grayed_is_gray_and_darker(deck_panel):
-    face = deck_panel._render(("volume", "louder", False))
-    gray = deck_panel._render(("gray", ("volume", "louder", False)))
-    r, g, b = gray.split()
-    assert r.tobytes() == g.tobytes() == b.tobytes()
-    assert max(gray.convert("L").tobytes()) < max(face.convert("L").tobytes())
+def test_deck_panel_queues_what_each_key_does(deck_panel, tmp_path):
+    book = _book_with_cover(tmp_path)
+    deck_panel.show(readalongbox.led_states(True, True, False), book, 0)
+    # The top of the cover and the play key play; the bottom of the cover
+    # is previous and next; the page number is not pressed.
+    assert _pressed(deck_panel) == ["play", "play", "play", "prev", "next"]
+    deck_panel.show(PLAYING, book, 2)
+    assert _pressed(deck_panel) == ["play", "play", "play", "prev"]  # no next on the last
+
+
+def test_deck_panel_has_no_prev_and_next_in_a_book_of_one_chapter(deck_panel, tmp_path):
+    import dataclasses
+    book = dataclasses.replace(_book_with_cover(tmp_path), turns=(), audiobook=True)
+    deck_panel.show(PLAYING, book, 0)
+    # The whole cover plays and pauses, unmarked, and there is no page number.
+    assert _pressed(deck_panel) == ["play"] * 5
+    assert deck_panel._shown[KEY["prev"]][4] is deck_panel._shown[KEY["next"]][4] is None
+    assert deck_panel._shown[KEY["page"]] == ("blank",)
+
+
+def test_deck_panel_is_black_and_ignores_keys_without_a_book(deck_panel):
+    deck_panel.show(readalongbox.led_states(False, False, False), None, 0)
+    assert _pressed(deck_panel) == []
+    assert set(deck_panel._shown.values()) == {("blank",)}
 
 
 def test_deck_panel_draws_a_held_key_pressed_in(deck_panel, tmp_path):
     book = _book_with_cover(tmp_path)
     deck_panel.show(PLAYING, book, 0)
-    for name in ("cover", "louder"):
+    for name in ("cover", "play", "prev"):
         deck_panel.writes.clear()
         deck_panel._on_key(deck_panel.deck, KEY[name], True)
         deck_panel.show(PLAYING, book, 0)
@@ -833,65 +828,72 @@ def test_deck_panel_draws_a_held_key_pressed_in(deck_panel, tmp_path):
         assert deck_panel.writes == [KEY[name], KEY[name]]
 
 
-def test_deck_panel_pulses_the_cover_while_a_book_waits(deck_panel, monkeypatch, tmp_path):
+def test_deck_panel_pulses_the_play_key_while_a_book_waits(deck_panel, monkeypatch, tmp_path):
     book = _book_with_cover(tmp_path)
     waiting = readalongbox.led_states(True, True, False)
     now = [100.0]
     monkeypatch.setattr(readalongbox.time, "monotonic", lambda: now[0])
     deck_panel.show(waiting, book, 0)
+    assert deck_panel._shown[KEY["play"]][1] == "play"
     deck_panel.writes.clear()
     deck_panel.show(waiting, book, 0)
     assert deck_panel.writes == []  # the same step of the pulse
     step = readalongbox.DECK_PULSE_SECS / readalongbox.DECK_PULSE_STEPS
+    glows = set()
     for _ in range(readalongbox.DECK_PULSE_STEPS):
         now[0] += step
         deck_panel.show(waiting, book, 0)
-    assert set(deck_panel.writes) == {KEY["cover"]}
+        glows.add(deck_panel._shown[KEY["play"]][2])
+    assert set(deck_panel.writes) == {KEY["play"]}
     assert len(deck_panel.writes) >= readalongbox.DECK_PULSE_STEPS - 1
-    zooms = {deck_panel._shown[KEY["cover"]][4]}
-    for _ in range(readalongbox.DECK_PULSE_STEPS):
-        now[0] += step
-        deck_panel.show(waiting, book, 0)
-        zooms.add(deck_panel._shown[KEY["cover"]][4])
-    assert min(zooms) == readalongbox.DECK_COVER_REST
-    assert max(zooms) == readalongbox.DECK_COVER_ZOOM
+    assert min(glows) < 0.01 and max(glows) > 0.99
     deck_panel.show(PLAYING, book, 0)
-    assert deck_panel._shown[KEY["cover"]][4] == 1.0  # still while playing
-
-
-def test_deck_cover_badge_says_play_while_waiting_and_pause_while_playing(
-        deck_panel, tmp_path):
-    book = _book_with_cover(tmp_path)
-    deck_panel.show(readalongbox.led_states(True, True, False), book, 0)
-    assert deck_panel._shown[KEY["cover"]][3] == "play"
-    deck_panel.show(PLAYING, book, 0)
-    assert deck_panel._shown[KEY["cover"]][3] == "pause"
+    assert deck_panel._shown[KEY["play"]] == ("play", "pause", 1.0, False)  # still
     deck_panel.show(readalongbox.led_states(True, False, True), book, 0)
-    assert deck_panel._shown[KEY["cover"]][3] is None  # finished
+    assert deck_panel._shown[KEY["play"]] == ("blank",)  # finished
 
 
-def test_deck_cover_image_draws_the_badge_and_the_breath(tmp_path):
-    from PIL import Image, ImageChops
-    # A cover with its top tenth red, where the title would be, on blue.
+def test_deck_cover_tiles_line_up_across_the_gap(tmp_path):
+    from PIL import Image
+    # A cover in four colours, one per quarter.
     path = tmp_path / "cover.png"
-    cover = Image.new("RGB", (100, 100), (0, 0, 255))
-    cover.paste((255, 0, 0), (0, 0, 100, 10))
+    cover = Image.new("RGB", (100, 100))
+    for (x, y), c in {(0, 0): (255, 0, 0), (50, 0): (0, 255, 0),
+                      (0, 50): (0, 0, 255), (50, 50): (255, 255, 0)}.items():
+        cover.paste(c, (x, y, x + 50, y + 50))
     cover.save(path)
-    plain = readalongbox.deck_cover_image(path, 80)
-    play = readalongbox.deck_cover_image(path, 80, badge="play")
-    pause = readalongbox.deck_cover_image(path, 80, badge="pause")
-    zoomed = readalongbox.deck_cover_image(path, 80, zoom=readalongbox.DECK_COVER_ZOOM)
-    small = readalongbox.deck_cover_image(path, 80, zoom=readalongbox.DECK_COVER_REST)
-    assert _differ(plain, play) and _differ(play, pause)
-    # The badge sits in the bottom-right corner only.
-    left, top, _r, _b = ImageChops.difference(plain, play).getbbox()
-    assert left >= 40 and top >= 40
-    # Zoomed into the top, the red top grows from 8 rows of the key to 12.
-    red = lambda img, y: img.getpixel((40, y))[0] > 200  # noqa: E731
-    assert red(plain, 6) and not red(plain, 10)
-    assert red(zoomed, 10) and not red(zoomed, 15)
-    # Zoomed out, the whole cover shrinks inside a black border.
-    assert small.getpixel((2, 40)) == (0, 0, 0) and plain.getpixel((2, 40)) != (0, 0, 0)
+    for (col, row), c in {(0, 0): (255, 0, 0), (1, 0): (0, 255, 0),
+                          (0, 1): (0, 0, 255), (1, 1): (255, 255, 0)}.items():
+        tile = readalongbox.deck_cover_tile(path, 80, col, row)
+        assert tile.size == (80, 80)
+        assert tile.getpixel((40, 40)) == c
+
+
+def test_deck_cover_tile_marks_its_outer_bottom_corner(tmp_path):
+    from PIL import ImageChops
+    path = _book_with_cover(tmp_path).cover
+    for col, mark in ((0, "prev"), (1, "next")):
+        plain = readalongbox.deck_cover_tile(path, 80, col, 1)
+        marked = readalongbox.deck_cover_tile(path, 80, col, 1, mark)
+        left, top, right, _b = ImageChops.difference(plain, marked).getbbox()
+        assert top >= 35
+        assert right <= 45 if col == 0 else left >= 35
+    lit = readalongbox.deck_cover_tile(path, 80, 1, 1, "next")
+    off = readalongbox.deck_cover_tile(path, 80, 1, 1, "next", False)
+    assert _differ(lit, off)
+
+
+def test_deck_play_image_glows_from_dull_to_bright():
+    dull = readalongbox.deck_play_image("play", 80, 0.0)
+    bright = readalongbox.deck_play_image("play", 80, 1.0)
+    held = readalongbox.deck_play_image("play", 80, 1.0, True)
+    pause = readalongbox.deck_play_image("pause", 80)
+
+    def saturation(img):
+        return sum(img.convert("HSV").getchannel("S").tobytes())
+
+    assert saturation(bright) > 2 * saturation(dull)
+    assert _differ(bright, held) and _differ(bright, pause)
 
 
 def test_deck_pulse_rises_and_falls():
@@ -913,17 +915,10 @@ def test_deck_faces_show_the_state():
     lit = readalongbox.deck_key_image("play", color, 80)
     off = readalongbox.deck_key_image("play", readalongbox.ICON_OFF, 80)
     held = readalongbox.deck_key_image("play", color, 80, held=True)
-    glow = readalongbox.deck_key_image("play", color, 80, glow=1.0)
     assert lit.size == (80, 80)
-    assert _differ(lit, off) and _differ(lit, held) and _differ(lit, glow)
+    assert _differ(lit, off) and _differ(lit, held)
     # The unavailable key is darker than the lit one.
     assert sum(off.convert("L").tobytes()) < sum(lit.convert("L").tobytes()) / 2
-    louder = readalongbox.deck_volume_image("louder", 80)
-    quieter = readalongbox.deck_volume_image("quieter", 80)
-    assert _differ(louder, quieter)
-    assert _differ(louder, readalongbox.deck_volume_image("louder", 80, held=True))
-    # The louder key shows more white: a bigger speaker and its waves.
-    assert sum(louder.convert("L").tobytes()) > sum(quieter.convert("L").tobytes())
 
 
 def test_deck_panel_reconnects(deck_panel, monkeypatch):
@@ -992,12 +987,13 @@ def test_deck_panel_closes_a_deck_it_cannot_set_up(monkeypatch):
 
 
 def test_deck_layout_fits_the_mini():
-    assert set(readalongbox.DECK_KEYS.values()) == {
-        "cover", "quieter", "louder", "prev", "page", "next"}
-    assert all(0 <= key < readalongbox.DECK_KEY_COUNT for key in readalongbox.DECK_KEYS)
-    # The cover is the play key; the bottom row, nearest the child, has
-    # back and forth with the page number between them.
-    assert (KEY["cover"], KEY["prev"], KEY["page"], KEY["next"]) == (0, 3, 4, 5)
+    keys = readalongbox.DECK_KEYS
+    assert sorted(keys) == ALL_KEYS
+    # The cover on the four keys on the left, its bottom two previous and
+    # next; play and the page number on the right.
+    assert sorted(readalongbox.DECK_COVER_KEYS) == [0, 1, 3, 4]
+    assert [keys[k] for k in (0, 1, 3, 4)] == ["cover", "cover", "prev", "next"]
+    assert (keys[2], keys[5]) == ("play", "page")
 
 
 def test_papirus_hat_present(tmp_path):
