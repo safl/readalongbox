@@ -166,6 +166,56 @@ def test_install_script_is_valid_bash(script, apps, tmp_path):
     assert path.read_text().count("\nCFG\n") == 2
 
 
+def test_cmdline_drops_resize_and_is_quiet(script, tmp_path):
+    # Pi OS's stock cmdline.txt. resize would grow the root partition over
+    # the state partition on first boot.
+    path = tmp_path / "cmdline.txt"
+    path.write_text("console=serial0,115200 console=tty1 root=PARTUUID=7c4d7f51-02 "
+                    "rootfstype=ext4 fsck.repair=yes rootwait resize\n")
+    subprocess.run(["sed", "-i", "-E", *script.CMDLINE_SED, str(path)], check=True)
+    assert path.read_text() == (
+        "console=serial0,115200 console=tty1 root=PARTUUID=7c4d7f51-02 "
+        f"rootfstype=ext4 fsck.repair=yes rootwait {script.QUIET_CMDLINE}\n")
+
+
+def test_bake_makes_the_state_partition(script, monkeypatch, tmp_path):
+    rc, calls = _with_image_calls(script, monkeypatch, tmp_path, ())
+    assert rc == 0
+    start = f"-{script.STATE_MIB}MiB"
+    assert calls[:5] == [
+        ["parted", "--script", "--", "/dev/loop99", "resizepart", "2", start],
+        ["e2fsck", "-fy", "/dev/loop99p2"],
+        ["resize2fs", "/dev/loop99p2"],
+        ["parted", "--script", "--", "/dev/loop99", "mkpart", "primary", "ext4", start, "100%"],
+        ["mkfs.ext4", "-q", "-F", "-L", script.STATE_LABEL, "/dev/loop99p3"],
+    ]
+
+
+def test_install_script_mounts_the_state_partition(script):
+    install = script._render_install_script([])
+    line = script.STATE_FSTAB
+    assert line.split()[:3] == [f"LABEL={script.STATE_LABEL}", script.STATE_DIR, "ext4"]
+    assert f"grep -qxF '{line}' /etc/fstab || echo '{line}' >> /etc/fstab" in install
+    assert f"mkdir -p {script.STATE_DIR}\n" in install
+    # The mount point belongs to root until tmpfiles hands it to kiosk.
+    tmpfiles = (ROOTFS / "etc/tmpfiles.d/kiosk-state.conf").read_text(encoding="utf-8")
+    assert f"d {script.STATE_DIR} 0755 kiosk kiosk -" in tmpfiles
+    assert f'state="${{KIOSK_STATE:-{script.STATE_DIR}}}"' in PROFILE.read_text(encoding="utf-8")
+
+
+def test_install_script_puts_overlayroot_in_the_initramfs(script):
+    install = script._render_install_script([])
+    assert "overlayroot" in script.APT_PACKAGES
+    assert "systemctl enable kiosk-readonly.service" in install
+    # MODULES=dep in the build's chroot picks the x86 build host's modules.
+    conf = (ROOTFS / "etc/initramfs-tools/conf.d/kiosk-modules.conf").read_text(encoding="utf-8")
+    assert "\nMODULES=most\n" in conf
+    # The build fails when an initramfs the Pi boots lacks overlayroot.
+    for initramfs in ("initramfs8", "initramfs_2712"):
+        # grep -q would end the pipe early, and pipefail fail the build.
+        assert f"lsinitramfs /boot/firmware/{initramfs} | grep overlayroot >/dev/null" in install
+
+
 def test_fstab_line_matches_udev_rule(apps):
     label, mountpoint, _fstype, options = apps["readalongbox"].fstab[0].split()[:4]
     assert label == "LABEL=READALONG"
@@ -456,6 +506,60 @@ def test_wifi_country_file_matches_the_script():
     assert '"etc/default/kiosk-wifi"' in SCRIPT.read_text(encoding="utf-8")
 
 
+def _readonly(tmp_path, *args):
+    """Run kiosk-readonly on a copy of Pi OS's cmdline.txt and fstab, with
+    a mount that does nothing."""
+    bindir = tmp_path / "bin"
+    bindir.mkdir(exist_ok=True)
+    for name in ("mount", "sync"):
+        (bindir / name).write_text("#!/bin/sh\nexit 0\n")
+        (bindir / name).chmod(0o755)
+    cmdline, fstab = tmp_path / "cmdline.txt", tmp_path / "fstab"
+    if not cmdline.exists():
+        cmdline.write_text("console=tty1 root=PARTUUID=7c4d7f51-02 rootwait quiet\n")
+        fstab.write_text(
+            "proc            /proc           proc    defaults          0       0\n"
+            "PARTUUID=7c4d7f51-01  /boot/firmware  vfat    defaults          0       2\n"
+            "PARTUUID=7c4d7f51-02  /               ext4    defaults,noatime  0       1\n")
+    env = {"PATH": f"{bindir}:/usr/bin:/bin", "KIOSK_CMDLINE": str(cmdline),
+           "KIOSK_FSTAB": str(fstab)}
+    proc = subprocess.run([str(ROOTFS / "usr/local/sbin/kiosk-readonly"), *args], env=env,
+                          capture_output=True, text=True, timeout=30)
+    return proc, cmdline.read_text(), fstab.read_text()
+
+
+def test_readonly_root_is_turned_on_and_off(tmp_path):
+    proc, cmdline, fstab = _readonly(tmp_path, "enable")
+    assert proc.returncode == 0, proc.stderr
+    assert cmdline == "overlayroot=tmpfs:recurse=0 console=tty1 root=PARTUUID=7c4d7f51-02 " \
+                      "rootwait quiet\n"
+    assert "PARTUUID=7c4d7f51-01  /boot/firmware  vfat    defaults,ro          0       2\n" in fstab
+    assert "/               ext4    defaults,noatime  0" in fstab
+    assert _readonly(tmp_path, "enable")[1:] == (cmdline, fstab)
+
+    proc, cmdline, fstab_after = _readonly(tmp_path, "disable")
+    assert proc.returncode == 0, proc.stderr
+    assert cmdline == "console=tty1 root=PARTUUID=7c4d7f51-02 rootwait quiet\n"
+    assert fstab_after == fstab
+    assert _readonly(tmp_path)[0].returncode == 2
+
+
+def test_readonly_root_is_turned_on_once_after_first_boot(script):
+    unit = (ROOTFS / "etc/systemd/system/kiosk-readonly.service").read_text(encoding="utf-8")
+    assert "ExecStart=/usr/local/sbin/kiosk-readonly enable" in unit
+    assert "ExecStartPost=/usr/bin/systemctl disable kiosk-readonly.service" in unit
+    assert "ExecStartPost=/usr/bin/systemctl --no-block reboot" in unit
+    after = next(ln for ln in unit.splitlines() if ln.startswith("After="))
+    for dep in ("first-boot-complete.target", "regenerate_ssh_host_keys.service",
+                "systemd-machine-id-commit.service"):
+        assert dep in after
+    assert "Before=getty@tty1.service" in unit
+    # recurse=0: overlayroot would otherwise put a tmpfs over the state
+    # partition and the books stick too.
+    loader = (ROOTFS / "usr/local/sbin/kiosk-readonly").read_text(encoding="utf-8")
+    assert "TOKEN=overlayroot=tmpfs:recurse=0\n" in loader
+
+
 # ---------------------------------------------------------------- kiosk profile
 
 
@@ -487,6 +591,19 @@ def test_kiosk_profile_starts_the_app_and_exits(tmp_path):
     assert "smashbox exited (rc=3)" in proc.stdout
     assert "STILL-A-SHELL" not in proc.stdout
     assert (tmp_path / "startx.args").read_text() == "/opt/smashbox/start.sh -- vt1 -nocursor\n"
+
+
+def test_kiosk_profile_keeps_app_state_on_the_state_partition(tmp_path):
+    env = _fake_kiosk(tmp_path, "smashbox")
+    (tmp_path / "bin/startx").write_text(
+        f'#!/bin/sh\necho "$XDG_STATE_HOME" > {tmp_path}/state\n')
+    state = tmp_path / "state-partition"
+    env["KIOSK_STATE"] = str(state)
+    _source_profile(env)
+    assert (tmp_path / "state").read_text() == "\n"
+    state.mkdir()
+    _source_profile(env)
+    assert (tmp_path / "state").read_text() == f"{state}\n"
 
 
 @pytest.mark.skipif(any(Path("/sys/class/drm").glob("card*-HDMI-A-*")),

@@ -15,7 +15,8 @@ Bake, into ``disk.raw_path``:
    ``~/system_imaging/cloud/``).
 2. Decompress + grow the raw image to ``disk.target_size_gib``.
 3. ``losetup --partscan`` the raw image; ``parted resizepart`` p2 to
-   fill the new space; ``e2fsck`` + ``resize2fs`` on the rootfs.
+   fill the new space but ``STATE_MIB``; ``e2fsck`` + ``resize2fs`` on
+   the rootfs; ``mkfs.ext4`` a state partition p3 in the rest.
 4. Mount root + ``boot/firmware``.
 5. Copy the shared ``rootfs/`` overlay (autologin getty, the kiosk
    user's ``.bash_profile``, the PaPiRus loader, wifi unblock, the X
@@ -24,7 +25,8 @@ Bake, into ``disk.raw_path``:
 6. Boot-partition housekeeping (idempotent):
      * comment out the stock ``vc4-kms-v3d`` overlay and append the HDMI
        and audio fragment to ``config.txt`` with begin/end markers.
-     * append quiet/plymouth flags to ``cmdline.txt``.
+     * drop ``resize`` from ``cmdline.txt`` and append quiet/plymouth
+       flags.
      * ``touch ssh`` to enable sshd at first boot.
      * remove the cloud-init seed files (``CLOUD_INIT_SEEDS``); the
        install script disables cloud-init.
@@ -33,8 +35,10 @@ Bake, into ``disk.raw_path``:
 8. Bind-mount ``/proc /sys /dev``, drop a static ``qemu-aarch64`` into
    the chroot, then ``chroot`` in and run the install script: apt
    packages for the base and every app, the ``kiosk`` autologin user,
-   the ``pi`` rescue user, the apps' fstab lines, cloud-init disabled,
-   the shared units enabled, image slimming.
+   the ``pi`` rescue user, the state partition's and the apps' fstab
+   lines, cloud-init disabled, the shared units enabled, overlayroot in
+   the initramfs, image slimming. ``kiosk-readonly.service`` turns the
+   read-only root on at first boot.
 9. Zero the free space and tear down.
 
 Derive, per app, into ``<gz_path>`` without the ``.gz``:
@@ -95,6 +99,7 @@ APT_PACKAGES = (
     "wireless-regdb",
     "plymouth",
     "plymouth-themes",
+    "overlayroot",
 )
 
 # Groups of the kiosk user: input devices, sound, GPU, the PaPiRus
@@ -108,6 +113,24 @@ QUIET_CMDLINE = (
     "systemd.show_status=0 splash plymouth.ignore-serial-consoles "
     "kiosk-quiet"
 )
+
+# sed expressions for cmdline.txt: drop ``resize``, which on first boot
+# grows the root partition to the end of the SD card, where the state
+# partition is, and append QUIET_CMDLINE.
+CMDLINE_SED = (
+    "-e", r"s/(^|[[:space:]])resize([[:space:]]|$)/\1\2/",
+    "-e", "s/[[:space:]]+/ /g",
+    "-e", f"s|[[:space:]]*$| {QUIET_CMDLINE}|",
+)
+
+# The partition after the root filesystem, mounted read-write at
+# STATE_DIR, for what the apps must remember while the root filesystem
+# is read-only. ext4 with a journal for the data as well, since the box
+# is stopped by pulling the plug.
+STATE_LABEL = "KIOSKSTATE"
+STATE_MIB = 64
+STATE_DIR = "/var/lib/kiosk"
+STATE_FSTAB = f"LABEL={STATE_LABEL} {STATE_DIR} ext4 defaults,noatime,data=journal,nofail 0 2"
 
 # Pi OS Trixie configures first boot with cloud-init from these files on
 # the boot partition. Its default config would lock the password of the
@@ -335,16 +358,24 @@ def _with_image(raw_path: Path, work, grow: bool = False) -> int:
 
 def _grow_rootfs(loop: str) -> int:
     """Pi OS Lite ships a ~512 MiB FAT boot partition (p1) and a small
-    ext4 rootfs (p2). Grow p2 to fill the truncated space, then resize
-    the filesystem."""
+    ext4 rootfs (p2). Grow p2 to fill the truncated space but the last
+    STATE_MIB, resize the filesystem, and make the state partition (p3)
+    in the rest."""
     log.info(f"Growing rootfs partition on {loop}p2")
-    if _run_sudo(["parted", "--script", loop, "resizepart", "2", "100%"]) != 0:
+    state_start = f"-{STATE_MIB}MiB"
+    if _run_sudo(["parted", "--script", "--", loop, "resizepart", "2", state_start]) != 0:
         return errno.EIO
     # e2fsck rc=1 means "fs errors found and corrected", which is
     # fine after a partition resize.
     if _run_sudo(["e2fsck", "-fy", f"{loop}p2"]) not in (0, 1):
         return errno.EIO
     if _run_sudo(["resize2fs", f"{loop}p2"]) != 0:
+        return errno.EIO
+    log.info(f"Making the state partition {loop}p3")
+    if _run_sudo(["parted", "--script", "--", loop,
+                  "mkpart", "primary", "ext4", state_start, "100%"]) != 0:
+        return errno.EIO
+    if _run_sudo(["mkfs.ext4", "-q", "-F", "-L", STATE_LABEL, f"{loop}p3"]) != 0:
         return errno.EIO
     return 0
 
@@ -565,7 +596,7 @@ def _render_install_script(apps: list[App]) -> str:
     fstab = "\n".join(
         f"mkdir -p {line.split()[1]}\n"
         f"grep -qxF '{line}' /etc/fstab || echo '{line}' >> /etc/fstab"
-        for app in apps for line in app.fstab)
+        for line in [STATE_FSTAB, *(ln for app in apps for ln in app.fstab)])
     units = [u for app in apps for u in app.units]
     disable = f"systemctl disable {' '.join(units)}" if units else ":"
     return textwrap.dedent(f"""
@@ -630,7 +661,7 @@ def _render_install_script(apps: list[App]) -> str:
         needs_root_rights=yes
         CFG
 
-        echo "[chroot] the apps' fstab entries"
+        echo "[chroot] the state partition's and the apps' fstab entries"
         {{fstab}}
 
         echo "[chroot] mask userconfig.service (we created users ourselves)"
@@ -642,13 +673,21 @@ def _render_install_script(apps: list[App]) -> str:
         touch /etc/cloud/cloud-init.disabled
 
         echo "[chroot] enabling getty@tty1, getty@tty2 rescue, sshd, "\
-"NetworkManager, wifi-unblock, papirus"
+"NetworkManager, wifi-unblock, papirus, readonly"
         systemctl enable getty@tty1.service
         systemctl enable getty@tty2.service
         systemctl enable ssh.service
         systemctl enable NetworkManager.service
         systemctl enable kiosk-wifi-unblock.service
         systemctl enable kiosk-papirus.service
+        systemctl enable kiosk-readonly.service
+
+        # Installing overlayroot rebuilt every kernel's initramfs, with
+        # MODULES=most from the rootfs tree; the Pi 4 boots initramfs8 and
+        # the Pi 5 initramfs_2712.
+        echo "[chroot] overlayroot is in every kernel's initramfs"
+        lsinitramfs /boot/firmware/initramfs8 | grep overlayroot >/dev/null
+        lsinitramfs /boot/firmware/initramfs_2712 | grep overlayroot >/dev/null
 
         # Packages may enable their units on install, as pcscd does with
         # pcscd.socket; each derived image enables only its app's.
@@ -713,18 +752,14 @@ def _remove_cloud_init_seeds(boot_fw: Path) -> int:
 
 
 def _edit_cmdline(cmdline_path: Path) -> int:
-    """Append quiet/plymouth flags to /boot/firmware/cmdline.txt,
-    idempotent via the ``kiosk-quiet`` sentinel."""
+    """Apply CMDLINE_SED to /boot/firmware/cmdline.txt, idempotent via
+    the ``kiosk-quiet`` sentinel."""
     rc = subprocess.call(
         ["sudo", "grep", "-q", "kiosk-quiet", str(cmdline_path)],
     )
     if rc == 0:
         return 0
-    return _run_sudo(
-        ["sed", "-i", "-E",
-         f"s|[[:space:]]*$| {QUIET_CMDLINE}|",
-         str(cmdline_path)]
-    )
+    return _run_sudo(["sed", "-i", "-E", *CMDLINE_SED, str(cmdline_path)])
 
 
 # ---------------------------------------------------------------------

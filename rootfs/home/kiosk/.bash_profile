@@ -28,6 +28,12 @@ if [ -z "${DISPLAY:-}" ] && [ "$(tty)" = "/dev/tty1" ]; then
     KIOSK_HEADLESS_OK=0
     # shellcheck source=/dev/null
     . "${KIOSK_CONF:-/etc/default/kiosk}" 2>/dev/null
+    # The root filesystem is read-only under a tmpfs overlay, so what the
+    # app must remember goes on the state partition.
+    state="${KIOSK_STATE:-/var/lib/kiosk}"
+    if [ -d "$state" ] && [ -w "$state" ]; then
+        export XDG_STATE_HOME="$state"
+    fi
     log="$HOME/$KIOSK_APP.log"
     # Run the app without exec, so when it exits we can show the tail of
     # the log on screen before getty respawns us. Otherwise the loop is

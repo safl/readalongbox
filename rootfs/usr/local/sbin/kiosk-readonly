@@ -1,0 +1,47 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: Simon A. F. Lund <os@safl.dk>
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+# Turn the read-only root filesystem on or off, from the next boot.
+#
+#   kiosk-readonly enable    root under a tmpfs overlay, boot partition ro
+#   kiosk-readonly disable   root writable again
+#
+# With it on, the initramfs (overlayroot) mounts the SD card's root
+# filesystem read-only and puts a tmpfs over it, so pulling the plug
+# cannot damage the root filesystem; changes last until the next boot.
+# recurse=0 leaves the other fstab mounts, the state partition and the
+# books stick, as they are. To change a file for good while it is on,
+# run "sudo overlayroot-chroot".
+#
+# kiosk-readonly.service runs "enable" once, on first boot, after the
+# first-boot setup has been written to the SD card.
+set -eu
+
+CMDLINE=${KIOSK_CMDLINE:-/boot/firmware/cmdline.txt}
+FSTAB=${KIOSK_FSTAB:-/etc/fstab}
+BOOT=${KIOSK_BOOT:-/boot/firmware}
+TOKEN=overlayroot=tmpfs:recurse=0
+
+case "${1:-}" in
+enable)
+    mount -o remount,rw "$BOOT"
+    grep -q "$TOKEN" "$CMDLINE" || sed -i "s|^|$TOKEN |" "$CMDLINE"
+    # A FAT partition mounted read-write is marked dirty until it is
+    # unmounted, so every pulled plug would leave it to be repaired.
+    sed -i -E "s|^([^#[:space:]]+[[:space:]]+$BOOT[[:space:]]+vfat[[:space:]]+)defaults([[:space:]])|\\1defaults,ro\\2|" "$FSTAB"
+    sync
+    echo "The root filesystem is read-only from the next boot."
+    ;;
+disable)
+    mount -o remount,rw "$BOOT"
+    sed -i "s|$TOKEN ||" "$CMDLINE"
+    sync
+    echo "The root filesystem is writable from the next boot; $BOOT stays read-only."
+    ;;
+*)
+    echo "usage: $0 enable|disable" >&2
+    exit 2
+    ;;
+esac

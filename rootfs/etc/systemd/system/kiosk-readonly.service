@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: Simon A. F. Lund <os@safl.dk>
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+# Once, on first boot: turn the read-only root on and reboot into it. It
+# runs after the first-boot setup, the SSH host keys and the machine id,
+# has been written to the SD card, since under the overlay that setup
+# would be lost and repeated at every boot. Before getty@tty1, so the
+# app does not start for the few seconds before the reboot.
+[Unit]
+Description=Make the root filesystem read-only from the next boot
+After=local-fs.target first-boot-complete.target regenerate_ssh_host_keys.service sshd-keygen.service systemd-machine-id-commit.service
+Before=getty@tty1.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/kiosk-readonly enable
+ExecStartPost=/usr/bin/systemctl disable kiosk-readonly.service
+ExecStartPost=/usr/bin/systemctl --no-block reboot
+
+[Install]
+WantedBy=multi-user.target
