@@ -26,8 +26,8 @@ the reader plays its tape, and the child reads along in the printed book.
 
 With a monitor attached, the player also shows a shelf of covers and, while a
 book plays, either the scanned page, turned at each chime, or the cover with a
-page counter. Without a monitor it runs audio-only: a book's tag starts it,
-the same tag again pauses and resumes it, and a tag that no book lists plays
+page counter. Without a monitor it runs audio-only: a book's tag plays it, the
+same tag again starts it if it was paused, and a tag that no book lists plays
 a short two-tone sound. A Stream Deck Mini pauses, turns pages and stops,
 and shows the cover and page number, with or without a monitor. A PaPiRus
 e-ink HAT or arcade buttons on GPIO work as well.

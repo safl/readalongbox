@@ -478,12 +478,14 @@ class TagReader(threading.Thread):
 
 
 def tag_action(book: Book | None, playing: Book | None, finished: bool) -> str:
-    """What placing the tag of ``book`` does: "open" it, "toggle" pause when
-    it is the book playing, or "unknown" when no book has the tag."""
+    """What placing the tag of ``book`` does: "open" it, "play" when it is
+    the open book, or "unknown" when no book has the tag. The open book's
+    tag never pauses it, since a reader that loses a tag for one poll
+    reports it placed again."""
     if book is None:
         return "unknown"
     if playing is not None and book.path == playing.path and not finished:
-        return "toggle"
+        return "play"
     return "open"
 
 
@@ -1547,10 +1549,9 @@ class Readalongbox:
 
     # ------------------------------------------------------------ reading
 
-    def open_book(self, book: Book, paused: bool = True):
+    def open_book(self, book: Book):
         """Opens ``book`` on its first page, or an audiobook where it was
-        left. A book opened by its tag waits for play; one chosen on the
-        shelf with play starts at once."""
+        left, and plays it."""
         at = 0.0
         if book.audiobook:
             at = max(0.0, self.bookmarks.get(book) - RESUME_REWIND_SECS)
@@ -1562,9 +1563,9 @@ class Readalongbox:
         self._prev_page_tex = None
         self._page_tex = self._load_page(0)
         self.turned_at = time.monotonic()
-        self.playback.start(book, at=at, paused=paused)
+        self.playback.start(book, at=at)
         self._bookmarked_at = time.monotonic()
-        self._bookmarked_paused = paused
+        self._bookmarked_paused = False
 
     def save_bookmark(self):
         """Writes where the open audiobook is, or forgets it once the book
@@ -1656,8 +1657,9 @@ class Readalongbox:
             self.save_bookmark()
             self.playback.stop()
             self.open_book(book)
-        elif action == "toggle":
-            self.playback.toggle_pause()
+        elif action == "play":
+            if self.playback.paused:
+                self.playback.toggle_pause()
         elif self.snd_unknown is not None and not self.playback.muted:
             self.snd_unknown.play()
 
@@ -1751,7 +1753,7 @@ class Readalongbox:
         elif key in (pygame.K_RIGHT, pygame.K_DOWN):
             self.shelf_idx = (self.shelf_idx + 1) % len(self.books)
         elif key in (pygame.K_RETURN, pygame.K_KP_ENTER, pygame.K_SPACE):
-            self.open_book(self.books[self.shelf_idx], paused=False)
+            self.open_book(self.books[self.shelf_idx])
 
     def _reading_key(self, key):
         if key in (pygame.K_SPACE, pygame.K_RETURN, pygame.K_KP_ENTER):

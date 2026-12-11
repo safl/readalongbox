@@ -181,14 +181,14 @@ def test_tag_action():
     a, b = _book("a"), _book("b")
     assert readalongbox.tag_action(a, None, False) == "open"
     assert readalongbox.tag_action(b, a, False) == "open"
-    assert readalongbox.tag_action(a, a, False) == "toggle"
+    assert readalongbox.tag_action(a, a, False) == "play"
     assert readalongbox.tag_action(a, a, True) == "open"
     assert readalongbox.tag_action(None, a, False) == "unknown"
 
 
 def test_tag_action_after_a_rescan():
     # A rescan replaces every Book object, the playing one included.
-    assert readalongbox.tag_action(_book("a"), _book("a"), False) == "toggle"
+    assert readalongbox.tag_action(_book("a"), _book("a"), False) == "play"
 
 
 def test_tone():
@@ -213,19 +213,15 @@ def headless_app(tmp_path, monkeypatch):
     pygame.quit()
 
 
-def test_headless_tags_open_play_pause_and_switch(headless_app):
+def test_headless_tags_open_play_and_switch(headless_app):
     app = headless_app
     assert app.renderer is None
     assert [b.title for b in app.books] == ["a", "b"]
     app.handle_tag("0A")
     assert app.state == "reading" and app.book.title == "a"
-    assert app.playback.paused  # a scanned book waits for play
-    app.handle_tag("0A")
-    assert not app.playback.paused
-    app.handle_tag("0A")
-    assert app.playback.paused
+    assert not app.playback.paused  # a scanned book plays at once
     app.handle_tag("0B")
-    assert app.book.title == "b" and app.playback.paused
+    assert app.book.title == "b" and not app.playback.paused
     app.handle_tag("FF")
     assert app.book.title == "b"
 
@@ -246,6 +242,7 @@ def test_a_waiting_book_draws_the_play_invite(tmp_path, monkeypatch):
     app = readalongbox.Readalongbox()
     try:
         app.handle_tag("0A")
+        app.handle_button("play")  # pause
         app.draw()
         assert app._invite_tex is not None
     finally:
@@ -319,14 +316,13 @@ def test_an_audiobook_opens_where_it_was_left(audiobook_app, state_dir):
     tape = book_for(app, "tape")
     app.bookmarks.set(tape, 100.0)
     app.handle_tag("0C")
-    assert app.playback.paused
+    app.handle_button("play")  # pause, so the position stands still
     assert app.playback.position() == pytest.approx(100.0 - readalongbox.RESUME_REWIND_SECS)
 
 
 def test_an_audiobook_is_bookmarked_when_another_book_is_scanned(audiobook_app, state_dir):
     app = audiobook_app
     app.handle_tag("0C")
-    app.handle_tag("0C")  # play
     app.playback._offset += 42.0  # as if it had played for 42 seconds
     app.handle_tag("0A")
     saved = readalongbox.Bookmarks(state_dir)
@@ -339,8 +335,7 @@ def test_an_audiobook_is_bookmarked_on_pause_and_while_playing(
     app = audiobook_app
     tape = book_for(app, "tape")
     app.handle_tag("0C")
-    app.handle_tag("0C")
-    app.tick_reading()  # play was pressed
+    app.tick_reading()
     assert app.bookmarks.get(tape) == pytest.approx(0.0, abs=0.5)
     app.playback._offset += 10.0
     app.tick_reading()
@@ -349,7 +344,7 @@ def test_an_audiobook_is_bookmarked_on_pause_and_while_playing(
     app.tick_reading()
     assert app.bookmarks.get(tape) == pytest.approx(10.0, abs=0.5)
     app.playback._offset += 5.0
-    app.handle_tag("0C")  # pause
+    app.handle_button("play")  # pause
     app.tick_reading()
     assert readalongbox.Bookmarks(state_dir).get(tape) == pytest.approx(15.0, abs=0.5)
 
@@ -376,6 +371,7 @@ def test_next_and_prev_move_between_chapters(tmp_path, monkeypatch, state_dir):
     app = readalongbox.Readalongbox(headless=True)
     try:
         app.handle_tag("0E")
+        app.handle_button("play")  # pause, so the position stands still
         app.handle_button("next")
         assert app.page == 1 and app.playback.paused
         assert app.playback.position() == pytest.approx(30.0)
@@ -400,6 +396,7 @@ def test_left_and_right_skip_in_an_audiobook(audiobook_app):
     app = audiobook_app
     app.bookmarks.set(book_for(app, "tape"), 105.0)
     app.handle_tag("0C")
+    app.handle_button("play")  # pause, so the position stands still
     app._reading_key(pygame.K_RIGHT)
     assert app.playback.paused
     assert app.playback.position() == pytest.approx(100.0 + readalongbox.SKIP_SECS)
@@ -450,7 +447,19 @@ def test_play_on_the_shelf_opens_the_book_playing(headless_app):
     assert app.state == "reading" and not app.playback.paused
 
 
-def test_headless_tag_toggles_after_an_unknown_tag(headless_app):
+def test_the_open_books_tag_plays_and_never_pauses(headless_app):
+    # A tag the reader loses for a poll and finds again is placed again.
+    app = headless_app
+    app.handle_tag("0A")
+    assert app.book.title == "a" and not app.playback.paused
+    app.handle_tag("0A")
+    assert not app.playback.paused
+    app.handle_button("play")  # pause
+    app.handle_tag("0A")
+    assert not app.playback.paused
+
+
+def test_headless_tag_plays_after_an_unknown_tag(headless_app):
     app = headless_app
     app.handle_tag("0A")
     app.handle_tag("FF")  # unknown: rescans the library
@@ -562,10 +571,8 @@ def test_tag_reader_survives_a_reader_that_fails(monkeypatch):
 def test_headless_pages_follow_the_clock(headless_app):
     app = headless_app
     app.handle_tag("0A")
-    time.sleep(0.3)
     app.tick_reading()
-    assert app.page == 0  # waiting for play
-    app.handle_button("play")
+    assert app.page == 0
     time.sleep(0.3)
     app.tick_reading()
     assert app.page == 1
@@ -693,8 +700,11 @@ def test_headless_buttons(mock_pins, tmp_path, monkeypatch):
         assert not lit(mock_pins, "play")
         app.handle_tag("0A")
         app.handle_buttons()
-        assert app.playback.paused  # waits for play, with the play lamp blinking
+        assert not app.playback.paused  # a scanned book plays at once
         assert lit(mock_pins, "next") and lit(mock_pins, "stop")
+        press(mock_pins, "play")
+        app.handle_buttons()
+        assert app.playback.paused
         press(mock_pins, "next")
         app.handle_buttons()
         assert app.page == 1 and app.playback.paused  # turning a page does not start it
