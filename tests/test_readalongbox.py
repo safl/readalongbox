@@ -483,6 +483,10 @@ def test_louder_and_quieter_stop_at_the_ends(headless_app, capsys):
 
 
 def test_volume_gains_rise_to_full():
+    # A quiet room needs the quietest steps; the app starts at -18 dB,
+    # with room both ways.
+    assert readalongbox.VOLUME_DB[0] <= -40.0
+    assert readalongbox.VOLUME_DB[readalongbox.VOLUME_DEFAULT] == -18.0
     gains = [readalongbox.volume_gain(i) for i in range(len(readalongbox.VOLUME_DB))]
     assert gains == sorted(gains) and gains[-1] == 1.0 and gains[0] < 0.1
     assert len(readalongbox.VOLUME_PITCHES) == len(readalongbox.VOLUME_DB)
@@ -803,21 +807,35 @@ def _pressed(deck_panel):
 def test_deck_panel_queues_what_each_key_does(deck_panel, tmp_path):
     book = _book_with_cover(tmp_path)
     deck_panel.show(readalongbox.led_states(True, True, False), book, 0)
-    # The top of the cover and the play key play; the bottom of the cover
-    # is previous and next; the page number is not pressed.
-    assert _pressed(deck_panel) == ["play", "play", "play", "prev", "next"]
+    # The top of the cover is quieter and louder, the bottom previous and
+    # next; the page number is not pressed.
+    assert _pressed(deck_panel) == ["play", "quieter", "louder", "prev", "next"]
     deck_panel.show(PLAYING, book, 2)
-    assert _pressed(deck_panel) == ["play", "play", "play", "prev"]  # no next on the last
+    assert _pressed(deck_panel) == ["play", "quieter", "louder", "prev"]  # no next on the last
 
 
 def test_deck_panel_has_no_prev_and_next_in_a_book_of_one_chapter(deck_panel, tmp_path):
     import dataclasses
     book = dataclasses.replace(_book_with_cover(tmp_path), turns=(), audiobook=True)
     deck_panel.show(PLAYING, book, 0)
-    # The whole cover plays and pauses, unmarked, and there is no page number.
-    assert _pressed(deck_panel) == ["play"] * 5
+    # The bottom of the cover plays and pauses, unmarked, and there is no
+    # page number.
+    assert _pressed(deck_panel) == ["play", "quieter", "louder", "play", "play"]
     assert deck_panel._shown[KEY["prev"]][4] is deck_panel._shown[KEY["next"]][4] is None
     assert deck_panel._shown[KEY["page"]] == ("blank",)
+
+
+def test_deck_panel_grays_out_volume_at_its_ends(deck_panel, tmp_path):
+    book = _book_with_cover(tmp_path)
+    top = len(readalongbox.VOLUME_DB) - 1
+    deck_panel.show(PLAYING, book, 0, top)
+    assert _pressed(deck_panel) == ["play", "quieter", "prev", "next"]
+    assert deck_panel._shown[KEY["louder"]][4:6] == ("louder", False)
+    assert deck_panel._shown[KEY["quieter"]][4:6] == ("quieter", True)
+    deck_panel.writes.clear()
+    deck_panel.show(PLAYING, book, 0, 0)
+    assert sorted(deck_panel.writes) == sorted([KEY["quieter"], KEY["louder"]])
+    assert _pressed(deck_panel) == ["play", "louder", "prev", "next"]
 
 
 def test_deck_panel_is_black_and_ignores_keys_without_a_book(deck_panel):
@@ -829,7 +847,7 @@ def test_deck_panel_is_black_and_ignores_keys_without_a_book(deck_panel):
 def test_deck_panel_draws_a_held_key_pressed_in(deck_panel, tmp_path):
     book = _book_with_cover(tmp_path)
     deck_panel.show(PLAYING, book, 0)
-    for name in ("cover", "play", "prev"):
+    for name in ("louder", "play", "prev"):
         deck_panel.writes.clear()
         deck_panel._on_key(deck_panel.deck, KEY[name], True)
         deck_panel.show(PLAYING, book, 0)
@@ -879,14 +897,15 @@ def test_deck_cover_tiles_line_up_across_the_gap(tmp_path):
         assert tile.getpixel((40, 40)) == c
 
 
-def test_deck_cover_tile_marks_its_outer_bottom_corner(tmp_path):
+def test_deck_cover_tile_marks_its_outer_corner(tmp_path):
     from PIL import ImageChops
     path = _book_with_cover(tmp_path).cover
-    for col, mark in ((0, "prev"), (1, "next")):
-        plain = readalongbox.deck_cover_tile(path, 80, col, 1)
-        marked = readalongbox.deck_cover_tile(path, 80, col, 1, mark)
-        left, top, right, _b = ImageChops.difference(plain, marked).getbbox()
-        assert top >= 35
+    for col, row, mark in ((0, 1, "prev"), (1, 1, "next"), (0, 0, "quieter"), (1, 0, "louder")):
+        plain = readalongbox.deck_cover_tile(path, 80, col, row)
+        marked = readalongbox.deck_cover_tile(path, 80, col, row, mark)
+        left, top, right, bottom = ImageChops.difference(plain, marked).getbbox()
+        # The shadow falls a few pixels below the ring.
+        assert top >= 35 if row == 1 else bottom <= 48
         assert right <= 45 if col == 0 else left >= 35
     lit = readalongbox.deck_cover_tile(path, 80, 1, 1, "next")
     off = readalongbox.deck_cover_tile(path, 80, 1, 1, "next", False)
@@ -1000,10 +1019,11 @@ def test_deck_layout_fits_the_mini():
     keys = readalongbox.DECK_KEYS
     assert sorted(keys) == ALL_KEYS
     # Play and the page number on the left; the cover on the four keys on
-    # the right, its bottom two previous and next.
+    # the right, its top two quieter and louder, its bottom two previous
+    # and next.
     assert (keys[0], keys[3]) == ("play", "page")
     assert sorted(readalongbox.DECK_COVER_KEYS) == [1, 2, 4, 5]
-    assert [keys[k] for k in (1, 2, 4, 5)] == ["cover", "cover", "prev", "next"]
+    assert [keys[k] for k in (1, 2, 4, 5)] == ["quieter", "louder", "prev", "next"]
 
 
 def test_papirus_hat_present(tmp_path):

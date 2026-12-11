@@ -14,7 +14,7 @@ installs both apps and the shared kiosk setup into a base image, then derives
 image starts only its own app; to change apps, flash the other image.
 
 Both images autologin the user `kiosk` on tty1, play sound through the 3.5 mm
-jack at -10 dB, support the PaPiRus e-ink HAT, and have a rescue user `pi`
+jack, support the PaPiRus e-ink HAT, and have a rescue user `pi`
 on tty2 and SSH.
 
 ## Readalongbox
@@ -28,8 +28,9 @@ With a monitor attached, the player also shows a shelf of covers and, while a
 book plays, either the scanned page, turned at each chime, or the cover with a
 page counter. Without a monitor it runs audio-only: a book's tag plays it, the
 same tag again starts it if it was paused, and a tag that no book lists plays
-a short two-tone sound. A Stream Deck Mini pauses, turns pages and stops,
-and shows the cover and page number, with or without a monitor. A PaPiRus
+a short two-tone sound. A Stream Deck Mini plays and pauses, turns pages
+and sets the volume, and shows the cover and page number, with or without a
+monitor. A PaPiRus
 e-ink HAT or arcade buttons on GPIO work as well.
 
 The readalongbox image boots straight into the player. Sound goes out the
@@ -45,12 +46,16 @@ labelled `READALONG`, which the image mounts read-only at `/media/readalong`.
 A Stream Deck Mini on USB is the control panel. Its six keys are laid out:
 
 ```
-[ cover ] [ page  ] [ stop ]
-[ prev  ] [ play  ] [ next ]
+[ play ] [ quieter ] [ louder ]
+[ page ] [ prev    ] [ next   ]
 ```
 
-The play key shows pause while a book plays, and blinks while it is paused.
-Control keys are dimmed when pressing them would do nothing. A deck plugged
+The book's cover is spread across the four keys on the right, each marked
+in its outer corner with a minus, a plus, or a previous or next symbol. In a
+book of one page or chapter, the bottom two keys play and pause instead. The
+play key shows pause while a book plays, and pulses while it is paused. A
+key is grayed out when pressing it would do nothing, such as louder at the
+loudest step or next on the last page. A deck plugged
 in after start is found within five seconds. The key layout is `DECK_KEYS`
 in `apps/readalongbox/readalongbox.py`.
 

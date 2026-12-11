@@ -405,9 +405,16 @@ def test_each_app_has_a_start_script(apps, name):
 def test_jack_level_is_capped(apps, name):
     start = (apps[name].rootfs / f"opt/{name}/start.sh").read_text(encoding="utf-8")
     levels = re.findall(r"sset PCM (-- )?(-?\d+(?:\.\d+)?)dB", start)
-    assert levels and all(float(db) < 0 for _sep, db in levels)
+    # Above 0 dB the jack amplifies, and may distort.
+    assert levels and all(float(db) <= 0 for _sep, db in levels)
     # Without "--", amixer reads -10dB as options and sets nothing.
     assert all(sep for sep, _db in levels)
+
+
+def test_readalongbox_leaves_the_volume_to_the_app():
+    # The app's volume keys set the level below the jack's 0 dB.
+    start = (REPO / "apps/readalongbox/rootfs/opt/readalongbox/start.sh").read_text()
+    assert "sset PCM -- 0dB" in start
 
 
 def test_readalongbox_start_passes_headless_on():

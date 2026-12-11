@@ -38,9 +38,10 @@ if [ -n "${DISPLAY:-}" ]; then
 fi
 
 # The first boot's alsactl init leaves the jack at -20 dB and alsa-restore
-# keeps it there. Pin -10 dB instead: loud enough with the speaker's knob
-# mid-way, and a ceiling on how loud it gets when a child turns it up.
-amixer -q -c Headphones sset PCM -- -10dB || true
+# keeps it there. Pin 0 dB, where the jack neither cuts nor amplifies: the
+# app sets the volume below it with the deck's keys, VOLUME_DB, whose top
+# step is the ceiling.
+amixer -q -c Headphones sset PCM -- 0dB || true
 
 export PYTHONUNBUFFERED=1
 export READALONGBOX_HEADLESS="${KIOSK_HEADLESS:-0}"

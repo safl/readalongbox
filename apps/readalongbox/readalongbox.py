@@ -516,12 +516,12 @@ BUTTONS = {
     "next": (22, 13),
     "stop": (23, 26),
 }
-# Volume levels of the recording below the jack's cap, quietest first, and
+# Volume levels of the recording below the jack's 0 dB, quietest first, and
 # the pitch of the tone that plays each one when the volume key is pressed
 # while no book plays.
-VOLUME_DB = (-24.0, -18.0, -12.0, -6.0, 0.0)
-VOLUME_PITCHES = (523.0, 587.0, 659.0, 784.0, 880.0)
-VOLUME_DEFAULT = 3
+VOLUME_DB = (-42.0, -36.0, -30.0, -24.0, -18.0, -12.0, -6.0, 0.0)
+VOLUME_PITCHES = (523.0, 587.0, 659.0, 698.0, 784.0, 880.0, 988.0, 1047.0)
+VOLUME_DEFAULT = 4
 
 
 def volume_gain(level: int) -> float:
@@ -593,11 +593,11 @@ class ButtonPanel:
 # Stream Deck Mini keys, numbered from the top left, row by row, laid out
 # for a child of three: play and pause on the top left, the page or chapter
 # below it, and the book's cover across the four keys on the right. The
-# cover's top two keys play and pause, and its bottom two are previous and
-# next, marked in their outer corners, in a book of more than one page or
-# chapter; otherwise they play and pause too. Volume is the speaker's knob,
-# and stop is on the keyboard.
-DECK_KEYS = {0: "play", 1: "cover", 2: "cover", 3: "page", 4: "prev", 5: "next"}
+# cover's top two keys are quieter and louder, and its bottom two are
+# previous and next in a book of more than one page or chapter, otherwise
+# play and pause; each is marked in its outer corner. Stop is on the
+# keyboard.
+DECK_KEYS = {0: "play", 1: "quieter", 2: "louder", 3: "page", 4: "prev", 5: "next"}
 DECK_KEY_COUNT = 6
 # The column and row of each cover key's part of the cover.
 DECK_COVER_KEYS = {1: (0, 0), 2: (1, 0), 4: (0, 1), 5: (1, 1)}
@@ -607,7 +607,8 @@ DECK_COVER_KEYS = {1: (0, 0), 2: (1, 0), 4: (0, 1), 5: (1, 1)}
 DECK_COVER_GAP = 0.275
 DECK_FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 ICON_COLORS = {"play": (80, 200, 120), "prev": (90, 160, 255),
-               "next": (90, 160, 255), "stop": (240, 90, 90)}
+               "next": (90, 160, 255), "stop": (240, 90, 90),
+               "quieter": (90, 160, 255), "louder": (90, 160, 255)}
 ICON_OFF = (60, 60, 70)
 
 
@@ -619,6 +620,8 @@ ICON_SHAPES = {
     "next": [("rect", (0.68, 0.24, 0.78, 0.76)),
              ("poly", ((0.22, 0.24), (0.22, 0.76), (0.64, 0.5)))],
     "stop": [("rect", (0.27, 0.27, 0.73, 0.73))],
+    "quieter": [("rect", (0.2, 0.41, 0.8, 0.59))],
+    "louder": [("rect", (0.2, 0.41, 0.8, 0.59)), ("rect", (0.41, 0.2, 0.59, 0.8))],
 }
 # The deck's key faces are drawn this many times larger and scaled down,
 # since ImageDraw draws without anti-aliasing.
@@ -745,23 +748,23 @@ def _deck_cover_span(path: Path | None, size: int):
 def deck_cover_tile(path: Path | None, size: int, col: int, row: int,
                     mark: str | None = None, mark_lit: bool = True, held: bool = False):
     """A cover key's face: its part of the cover, at column ``col`` and row
-    ``row`` of the two by two keys, darkened while ``held``. ``mark``,
-    "prev" or "next", draws that symbol on a disc in the tile's outer
-    bottom corner, blue, or gray when not ``mark_lit``, with a white ring
-    and a shadow to set it off from any cover."""
+    ``row`` of the two by two keys, darkened while ``held``. ``mark``, a
+    symbol of ICON_SHAPES, is drawn on a disc in the tile's outer corner,
+    in its color, or gray when not ``mark_lit``, with a white ring and a
+    shadow to set it off from any cover."""
     step = size + round(size * DECK_COVER_GAP)
     img = _rounded(_deck_cover_span(path, size).crop(
         (col * step, row * step, col * step + size, row * step + size)))
     if mark is not None:
         s = size * DECK_SUPERSAMPLE
         cx = 0.25 if col == 0 else 0.75
+        cy = 0.25 if row == 0 else 0.75
         ring, disc, symbol = (Image.new("L", (s, s), 0) for _ in range(3))
-        ImageDraw.Draw(ring).ellipse(((cx - 0.215) * s, 0.535 * s, (cx + 0.215) * s, 0.965 * s),
-                                     fill=255)
-        ImageDraw.Draw(disc).ellipse(((cx - 0.2) * s, 0.55 * s, (cx + 0.2) * s, 0.95 * s),
-                                     fill=255)
+        for layer, r in ((ring, 0.215), (disc, 0.2)):
+            ImageDraw.Draw(layer).ellipse(((cx - r) * s, (cy - r) * s, (cx + r) * s, (cy + r) * s),
+                                          fill=255)
         _draw_symbol(ImageDraw.Draw(symbol), mark, s, 255, round(s * 0.01),
-                     dx=(cx - 0.5) * s, dy=0.25 * s, scale=0.33)
+                     dx=(cx - 0.5) * s, dy=(cy - 0.5) * s, scale=0.33)
         # The mark is drawn on its own layer, so the rest of the tile keeps
         # the cover's pixels: its shadow in black, then the ring, disc and
         # symbol, pasted onto the tile through the shadow and ring.
@@ -940,7 +943,7 @@ class StreamDeckPanel:
         if not self.deck.connected():
             self.close()
             return
-        wants = self._wants(states, book, page)
+        wants = self._wants(states, book, page, volume)
         self._actions = {key: action for key, (action, _face) in wants.items() if action}
         for key, (_action, want) in wants.items():
             if self._shown.get(key) == want:
@@ -954,13 +957,16 @@ class StreamDeckPanel:
                 return
             self._shown[key] = want
 
-    def _wants(self, states: dict[str, str], book: Book | None, page: int) -> dict:
+    def _wants(self, states: dict[str, str], book: Book | None, page: int,
+               volume: int = VOLUME_DEFAULT) -> dict:
         """What each key does and shows: the button name a press queues, or
         None, and the arguments of its face, ("blank",) for a black key.
-        The cover keys play and pause, except that in a book of more than
-        one page or chapter the bottom two are previous and next, next
-        grayed out and doing nothing on the last. The play key shows play
-        while the book waits, breathing, and pause while it plays."""
+        The cover's top keys are quieter and louder, each grayed out and
+        doing nothing at its end of VOLUME_DB. Its bottom keys play and
+        pause, except that in a book of more than one page or chapter they
+        are previous and next, next grayed out and doing nothing on the
+        last. The play key shows play while the book waits, breathing, and
+        pause while it plays."""
         glow = deck_pulse(time.monotonic())
         wants = {}
         for key in range(DECK_KEY_COUNT):
@@ -972,7 +978,11 @@ class StreamDeckPanel:
             elif key in DECK_COVER_KEYS:
                 col, row = DECK_COVER_KEYS[key]
                 action, mark, lit = "play", None, True
-                if name in ("prev", "next") and states[name] != "off" and book.page_count > 1:
+                if name in ("quieter", "louder"):
+                    mark = action = name
+                    if volume == (0 if name == "quieter" else len(VOLUME_DB) - 1):
+                        action, lit = None, False
+                elif name in ("prev", "next") and states[name] != "off" and book.page_count > 1:
                     mark = action = name
                     if name == "next" and page + 1 >= book.page_count:
                         action, lit = None, False
