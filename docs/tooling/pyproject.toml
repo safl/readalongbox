@@ -1,0 +1,23 @@
+# SPDX-FileCopyrightText: Simon A. F. Lund <os@safl.dk>
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+[build-system]
+requires = ["setuptools>=69.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "toyboxes-docs"
+version = "0.0.1"
+requires-python = ">=3.12"
+dependencies = [
+    "sphinx>=9.0",
+    "sphinx-autobuild>=2024.0",
+    "sphinx-copybutton",
+    "furo",
+]
+
+[project.scripts]
+toyboxes-docs-build-html = "toyboxes_docs:build_html"
+toyboxes-docs-serve = "toyboxes_docs:serve"
+toyboxes-docs-clean = "toyboxes_docs:clean"

@@ -19,7 +19,7 @@ VERSION   := $(shell awk -F'"' '/^__version__/ {print $$2; exit}' $(SMASHBOX) 2>
 .DEFAULT_GOAL := help
 
 .PHONY: help venv run-smashbox run-readalongbox demo lint test media-deps image \
-        clean clean-image distclean
+        docs-build-prep docs-build docs-view docs clean clean-image distclean
 
 help:
 	@echo "Kiosk apps v$(VERSION) for a Raspberry Pi: $(APPS)"
@@ -37,6 +37,12 @@ help:
 	@echo "  make media-deps         pipx install cijoe (one-time)"
 	@echo "  make image              Bake once, derive one flashable image per app"
 	@echo "                            -> $(IMAGE_DIR)/<app>-$(VARIANT)-arm64.img.gz"
+	@echo
+	@echo "Docs:"
+	@echo "  make docs-build-prep    pipx install the docs tooling (one-time)"
+	@echo "  make docs-build         Build the HTML documentation -> docs/builddir/html"
+	@echo "  make docs-view          Serve the documentation, rebuilt on every change"
+	@echo "  make docs               Both docs-build-prep and docs-build"
 	@echo
 	@echo "Cleanup:"
 	@echo "  make clean              Remove venv"
@@ -100,6 +106,20 @@ image:
 	@echo "  bty flash file://$(IMAGE_DIR)/<app>-$(VARIANT)-arm64.img.gz /dev/sdX --yes"
 	@echo "  gzip -dc <app>-$(VARIANT)-arm64.img.gz | sudo dd of=/dev/sdX bs=4M conv=fsync status=progress"
 	@echo "=================================================================="
+
+# ---------- Documentation ------------------------------------------------
+
+docs-build-prep:
+	pipx install docs/tooling --force
+
+docs-build:
+	toyboxes-docs-clean
+	toyboxes-docs-build-html
+
+docs-view:
+	toyboxes-docs-serve --open-browser
+
+docs: docs-build-prep docs-build
 
 clean:
 	rm -rf $(VENV) .pytest_cache .ruff_cache

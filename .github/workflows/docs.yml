@@ -1,0 +1,67 @@
+---
+# SPDX-FileCopyrightText: Simon A. F. Lund <os@safl.dk>
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+name: docs
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches:
+    - "main"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+
+    steps:
+    - name: Grab source
+      uses: actions/checkout@v7
+
+    - name: Build HTML
+      run: |
+        pipx install docs/tooling
+        make docs-build
+
+    - name: Upload HTML
+      uses: actions/upload-artifact@v7
+      with:
+        name: docs-html
+        path: docs/builddir/html
+        if-no-files-found: error
+
+    # Here rather than in deploy, so that re-running a failed deploy reuses this
+    # one artifact; each run of the step adds another, which deploy-pages refuses
+    - name: Upload the Pages artifact
+      if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      uses: actions/upload-pages-artifact@v5
+      with:
+        path: docs/builddir/html
+
+  deploy:
+    # Deploy on pushes to main only; PR and dispatch builds stay artifacts-only
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+      contents: read
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+    - uses: actions/configure-pages@v6
+
+    - id: deployment
+      uses: actions/deploy-pages@v5

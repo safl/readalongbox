@@ -45,3 +45,6 @@ cijoe-archive/
 # books. They live on the USB stick and are not ours to distribute.
 /books/
 /.demo-raw/
+
+# Documentation builds
+/docs/builddir/

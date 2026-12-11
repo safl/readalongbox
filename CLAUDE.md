@@ -9,13 +9,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-Two pygame kiosk apps for a Raspberry Pi 4, plus a cijoe pipeline that builds one Raspberry Pi OS Trixie image per app, each booting straight into its app. The repository started as readalongbox; smashbox, formerly its own repository, was merged in with its history.
+Two pygame kiosk apps for a Raspberry Pi 4, plus a cijoe pipeline that builds one Raspberry Pi OS Trixie image per app, each booting straight into its app. The repository, `safl/toyboxes`, started as `safl/readalongbox`, which GitHub redirects to it; smashbox, formerly its own repository, was merged in with its history.
 
 - `apps/readalongbox/readalongbox.py`: a player for read-along books with cassette tapes. `apps/readalongbox/tools/readalongbox_import.py` turns a digitized tape side into a book directory by correlating a reference chime against the recording, or a whole tape without chimes into an audiobook, its sides joined into one recording; `apps/readalongbox/tools/make_demo_book.py` makes a synthetic book for `make demo` and the tests.
 - `apps/smashbox/smashbox.py`: a fullscreen keyboard smash toy for toddlers, with recorded samples in `apps/smashbox/assets/sounds/`.
 - `apps/<app>/rootfs/`: the files only that app needs, among them `/opt/<app>/start.sh`.
 - `rootfs/`: the shared kiosk setup, generic and naming no app.
 - `tasks/` + `configs/` + `scripts/`: the cijoe workflow.
+- `docs/`: the user documentation, Sphinx with reStructuredText in `docs/src/<topic>/index.rst` and the build tooling in `docs/tooling` (`toyboxes-docs-build-html`, `-serve`, `-clean`), laid out as in safl/yace. `.github/workflows/docs.yml` builds it with warnings as errors and deploys it to GitHub Pages, at https://safl.dk/toyboxes, on pushes to main. The README is short and points there; a change to what the apps or images do updates the page that describes it.
 
 The books are digitized recordings and scans of published books. They must never be committed or put into an image: they live on a USB stick labelled `READALONG`, mounted read-only at `/media/readalong`. The label is not `READALONGBOX` because FAT32 and exFAT labels hold at most 11 characters. `/books/` is in `.gitignore` for local testing.
 
@@ -31,6 +32,8 @@ make run-readalongbox     # windowed (READALONGBOX_WINDOWED=1)
 make lint                 # ruff over apps scripts tests
 make test                 # pytest under SDL dummy drivers
 make image                # cijoe -> ~/system_imaging/disk/<app>-rpi-arm64.img.gz for each app
+make docs                 # pipx install docs/tooling, build docs/builddir/html
+make docs-view            # serve the docs, rebuilt on every change
 ```
 
 `pyproject.toml` puts `apps/smashbox` and `apps/readalongbox` on pytest's path. `tests/test_readalongbox.py` and `tests/test_import.py` cover readalongbox; `tests/test_smashbox.py` and `tests/test_games.py` cover smashbox, the latter constructing `Smashbox()` on SDL's `offscreen` driver with `SDL_RENDER_DRIVER=software`, since the CI runner has no GL; `tests/test_build_script.py` covers the build script, both rootfs trees and the profile. `.github/workflows/ci.yml` runs `make lint test` on pushes to main and on PRs.
